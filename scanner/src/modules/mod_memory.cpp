@@ -428,6 +428,7 @@ void RunMemoryModule(const ScanContext& ctx, ScanReport& report, const ProgressC
             for (const auto& reg : list) {
                 if (scanned_bytes >= pt.proc_budget) break;
                 SIZE_T offset = 0;
+                int consecutive_fail_pages = 0;
                 std::vector<uint8_t> tail;
                 while (offset < reg.RegionSize && scanned_bytes < pt.proc_budget) {
                     SIZE_T to_read = (std::min)(kChunkSize, reg.RegionSize - offset);
@@ -436,9 +437,15 @@ void RunMemoryModule(const ScanContext& ctx, ScanReport& report, const ProgressC
 
                     SIZE_T got = 0;
                     LPCVOID remote_ptr = reinterpret_cast<LPCVOID>(reinterpret_cast<uintptr_t>(reg.BaseAddress) + offset);
-                    if (!ReadProcessMemory(pt.proc.get(), remote_ptr, buf.data() + prefix, to_read, &got) || got == 0) {
-                        break;
+                    BOOL ok = ReadProcessMemory(pt.proc.get(), remote_ptr, buf.data() + prefix, to_read, &got);
+                    if (got == 0) {
+                        tail.clear();
+                        ++consecutive_fail_pages;
+                        if (consecutive_fail_pages >= 16) break;
+                        offset += kPageSize;
+                        continue;
                     }
+                    consecutive_fail_pages = 0;
                     SIZE_T total = prefix + got;
                     scanned_bytes += got;
                     total_scanned_bytes += got;
@@ -475,9 +482,16 @@ void RunMemoryModule(const ScanContext& ctx, ScanReport& report, const ProgressC
                     }
 
                     emit_mem_progress();
-                    if (got > kOverlap) tail.assign(buf.data() + total - kOverlap, buf.data() + total);
-                    else tail.clear();
-                    offset += to_read;
+                    offset += got;
+                    if (!ok && got < to_read) {
+                        SIZE_T next_page = ((offset + kPageSize) / kPageSize) * kPageSize;
+                        offset = (next_page > offset) ? next_page : (offset + kPageSize);
+                        tail.clear();
+                    } else if (got > kOverlap) {
+                        tail.assign(buf.data() + total - kOverlap, buf.data() + total);
+                    } else {
+                        tail.clear();
+                    }
                 }
             }
         };

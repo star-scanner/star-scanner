@@ -57,12 +57,11 @@ std::string BuildDryRunSummary(const ScanContext& ctx) {
        << " (past 24h or since PC boot)\n";
     os << "Would inspect:\n";
     os << "  [1] Environment: Running javaw.exe / java.exe processes (PROCESS_QUERY_INFORMATION | PROCESS_VM_READ)\n";
-    os << "  [2] Memory: Minecraft PID(s) + dllhost.exe Image/Mapped/Private regions via VirtualQueryEx\n";
-    os << "  [3] Injection: Unbacked executable regions, thread start addresses, loaded DLL Authenticode trust\n";
-    os << "  [4] Mods & Versions: Auto-detected gameDir\\mods & \\versions, %APPDATA%\\.minecraft\\mods, Feather/Modrinth/Prism/CurseForge\n";
-    os << "  [5] Forensics: %APPDATA%\\Microsoft\\Windows\\Recent, %USERPROFILE%\\Downloads, C:\\$Recycle.Bin\\<SID>\\$I*, "
-          "C:\\Windows\\Prefetch\\*.pf, BAM/UserAssist/AppCompatCache registry, \\\\.\\C: USN Journal\n";
-    os << "  [6] Bypass Evidence: Read-only Prefetch attrs, Event IDs 3079/1102/104, eventlog service state, hosts file\n";
+    os << "  [2] Memory: Active Minecraft PID Image/Mapped/Private regions via VirtualQueryEx\n";
+    os << "  [3] Injection: Unbacked PE manual maps, inline detours, generic clicker hooks, loaded & javaw.exe Prefetch DLLs\n";
+    os << "  [4] Mods & Versions: Active instance mods & versions JAR/bytecode inspection\n";
+    os << "  [5] Forensics: Active-instance & Downloads/Desktop .jar/.exe/.dll NTFS USN Journal\n";
+    os << "  [6] Bypass Evidence: Read-only Prefetch, Event IDs 3079/1102/104, eventlog/hosts, 1h suspicious/bypass commands\n";
     return os.str();
 }
 

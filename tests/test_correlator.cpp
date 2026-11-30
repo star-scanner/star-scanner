@@ -79,6 +79,14 @@ int RunCorrelatorTests() {
         fails += Check(r.verdict == Verdict::Clean, "TamperingEvidence alone must never auto-verdict Detected/Suspicious");
     }
 
+    // 5. Malformed or overflowing version strings must never throw
+    {
+        fails += Check(IsMcVersionInRange("1.99999999999999999999", "1.20.0", "1.21.11") == false,
+            "Overflow version segment must safely clamp to 0 without throwing");
+        fails += Check(IsMcVersionInRange("1.21.11", "1.20.0", "1.21.11") == true,
+            "Valid version inside range must return true");
+    }
+
     if (fails == 0) std::cout << "PASS: test_correlator\n";
     return fails;
 }

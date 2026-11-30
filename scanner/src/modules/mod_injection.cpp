@@ -60,15 +60,23 @@ bool IsExecutableProtect(DWORD protect) {
            p == PAGE_EXECUTE_READWRITE || p == PAGE_EXECUTE_WRITECOPY;
 }
 
+template <typename T>
+bool ReadLe(const uint8_t* data, size_t size, size_t off, T& out) {
+    if (!data || off > size || sizeof(T) > size - off) return false;
+    std::memcpy(&out, data + off, sizeof(T));
+    return true;
+}
+
 bool HasValidPeHeader(HANDLE proc, LPCVOID base) {
     uint8_t hdr[4096]{};
     SIZE_T got = 0;
     if (!ReadProcessMemory(proc, base, hdr, sizeof(hdr), &got) || got < 256) return false;
     if (hdr[0] != 'M' || hdr[1] != 'Z') return false;
-    uint32_t e_lfanew = *reinterpret_cast<const uint32_t*>(hdr + 0x3C);
-    if (e_lfanew < 0x40 || e_lfanew + sizeof(IMAGE_NT_HEADERS64) > got) return false;
-    return hdr[e_lfanew] == 'P' && hdr[e_lfanew + 1] == 'E' &&
-           hdr[e_lfanew + 2] == 0 && hdr[e_lfanew + 3] == 0;
+    uint32_t e_lfanew = 0;
+    if (!ReadLe(hdr, got, 0x3C, e_lfanew)) return false;
+    if (e_lfanew < 0x40 || e_lfanew > got - sizeof(IMAGE_NT_HEADERS64)) return false;
+    uint32_t pe_sig = 0;
+    return ReadLe(hdr, got, e_lfanew, pe_sig) && pe_sig == IMAGE_NT_SIGNATURE;
 }
 
 bool HasPackedSectionOnDisk(const std::wstring& path) {
@@ -79,15 +87,19 @@ bool HasPackedSectionOnDisk(const std::wstring& path) {
     DWORD got = 0;
     if (!ReadFile(f.get(), hdr, sizeof(hdr), &got, nullptr) || got < 256) return false;
     if (hdr[0] != 'M' || hdr[1] != 'Z') return false;
-    uint32_t e_lfanew = *reinterpret_cast<const uint32_t*>(hdr + 0x3C);
-    if (e_lfanew < 0x40 || e_lfanew + sizeof(IMAGE_NT_HEADERS64) > got) return false;
-    auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(hdr + e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
-    size_t sec_off = e_lfanew + sizeof(DWORD) + sizeof(IMAGE_FILE_HEADER) + nt->FileHeader.SizeOfOptionalHeader;
-    for (WORD s = 0; s < nt->FileHeader.NumberOfSections && sec_off + (s + 1) * sizeof(IMAGE_SECTION_HEADER) <= got; ++s) {
-        const auto* sh = reinterpret_cast<const IMAGE_SECTION_HEADER*>(hdr + sec_off + s * sizeof(IMAGE_SECTION_HEADER));
+    uint32_t e_lfanew = 0;
+    if (!ReadLe(hdr, got, 0x3C, e_lfanew)) return false;
+    if (e_lfanew < 0x40 || e_lfanew > got - sizeof(IMAGE_NT_HEADERS64)) return false;
+    IMAGE_NT_HEADERS64 nt{};
+    if (!ReadLe(hdr, got, e_lfanew, nt) || nt.Signature != IMAGE_NT_SIGNATURE) return false;
+    size_t sec_off = static_cast<size_t>(e_lfanew) + sizeof(DWORD) + sizeof(IMAGE_FILE_HEADER) + nt.FileHeader.SizeOfOptionalHeader;
+    if (sec_off > got) return false;
+    for (WORD s = 0; s < nt.FileHeader.NumberOfSections && sec_off + sizeof(IMAGE_SECTION_HEADER) <= got; ++s) {
+        IMAGE_SECTION_HEADER sh{};
+        if (!ReadLe(hdr, got, sec_off, sh)) break;
+        sec_off += sizeof(IMAGE_SECTION_HEADER);
         char nm[9]{};
-        std::memcpy(nm, sh->Name, 8);
+        std::memcpy(nm, sh.Name, 8);
         std::string sl = ToLowerAscii(nm);
         if (sl.find("vmp") != std::string::npos || sl.find("themida") != std::string::npos ||
             sl.find("winlice") != std::string::npos || sl.find("upx") != std::string::npos) {
@@ -408,58 +420,60 @@ InjectedDllInfo InspectRemoteDllImage(
     uint8_t hdr[4096]{};
     SIZE_T hdr_got = 0;
     uint32_t img_size = static_cast<uint32_t>(fallback_region_size);
+    uint32_t e_lfanew = 0;
     if (ReadProcessMemory(proc, reinterpret_cast<LPCVOID>(base), hdr, sizeof(hdr), &hdr_got) && hdr_got >= 256 &&
-        hdr[0] == 'M' && hdr[1] == 'Z') {
-        uint32_t e_lfanew = *reinterpret_cast<const uint32_t*>(hdr + 0x3C);
-        if (e_lfanew >= 0x40 && e_lfanew + sizeof(IMAGE_NT_HEADERS64) <= hdr_got) {
-            auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(hdr + e_lfanew);
-            if (nt->Signature == IMAGE_NT_SIGNATURE) {
-                info.pe_compile_time = FormatLocalIso(nt->FileHeader.TimeDateStamp);
-                if (nt->OptionalHeader.SizeOfImage > 0) {
-                    img_size = nt->OptionalHeader.SizeOfImage;
-                }
+        hdr[0] == 'M' && hdr[1] == 'Z' &&
+        ReadLe(hdr, hdr_got, 0x3C, e_lfanew) &&
+        e_lfanew >= 0x40 && e_lfanew <= hdr_got - sizeof(IMAGE_NT_HEADERS64)) {
+        IMAGE_NT_HEADERS64 nt{};
+        if (ReadLe(hdr, hdr_got, e_lfanew, nt) && nt.Signature == IMAGE_NT_SIGNATURE) {
+            info.pe_compile_time = FormatLocalIso(nt.FileHeader.TimeDateStamp);
+            if (nt.OptionalHeader.SizeOfImage > 0) {
+                img_size = nt.OptionalHeader.SizeOfImage;
+            }
 
-                size_t sec_off = e_lfanew + sizeof(DWORD) + sizeof(IMAGE_FILE_HEADER) + nt->FileHeader.SizeOfOptionalHeader;
-                WORD nsec = nt->FileHeader.NumberOfSections;
-                for (WORD s = 0; s < nsec && sec_off + (s + 1) * sizeof(IMAGE_SECTION_HEADER) <= hdr_got; ++s) {
-                    const auto* sh = reinterpret_cast<const IMAGE_SECTION_HEADER*>(hdr + sec_off + s * sizeof(IMAGE_SECTION_HEADER));
-                    char sname[9]{};
-                    std::memcpy(sname, sh->Name, 8);
-                    std::string sl = ToLowerAscii(sname);
-                    if (sl.find("vmp") != std::string::npos || sl.find("themida") != std::string::npos ||
-                        sl.find("winlice") != std::string::npos || sl.find("upx") != std::string::npos) {
-                        info.is_packed = true;
+            size_t sec_off = static_cast<size_t>(e_lfanew) + sizeof(DWORD) + sizeof(IMAGE_FILE_HEADER) + nt.FileHeader.SizeOfOptionalHeader;
+            WORD nsec = nt.FileHeader.NumberOfSections;
+            for (WORD s = 0; s < nsec && sec_off <= hdr_got && sec_off + sizeof(IMAGE_SECTION_HEADER) <= hdr_got; ++s) {
+                IMAGE_SECTION_HEADER sh{};
+                if (!ReadLe(hdr, hdr_got, sec_off, sh)) break;
+                sec_off += sizeof(IMAGE_SECTION_HEADER);
+                char sname[9]{};
+                std::memcpy(sname, sh.Name, 8);
+                std::string sl = ToLowerAscii(sname);
+                if (sl.find("vmp") != std::string::npos || sl.find("themida") != std::string::npos ||
+                    sl.find("winlice") != std::string::npos || sl.find("upx") != std::string::npos) {
+                    info.is_packed = true;
+                }
+            }
+
+            const auto& exp_dir_ref = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+            if (exp_dir_ref.VirtualAddress > 0 && exp_dir_ref.Size >= sizeof(IMAGE_EXPORT_DIRECTORY)) {
+                IMAGE_EXPORT_DIRECTORY exp_dir{};
+                SIZE_T eg = 0;
+                if (ReadProcessMemory(proc, reinterpret_cast<LPCVOID>(base + exp_dir_ref.VirtualAddress), &exp_dir, sizeof(exp_dir), &eg) && eg == sizeof(exp_dir)) {
+                    std::string ename = ReadRemoteAsciiZ(proc, base + exp_dir.Name);
+                    if (!ename.empty() && info.dll_name.empty()) {
+                        info.dll_name = ename;
                     }
                 }
+            }
 
-                const auto& exp_dir_ref = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
-                if (exp_dir_ref.VirtualAddress > 0 && exp_dir_ref.Size >= sizeof(IMAGE_EXPORT_DIRECTORY)) {
-                    IMAGE_EXPORT_DIRECTORY exp_dir{};
-                    SIZE_T eg = 0;
-                    if (ReadProcessMemory(proc, reinterpret_cast<LPCVOID>(base + exp_dir_ref.VirtualAddress), &exp_dir, sizeof(exp_dir), &eg) && eg == sizeof(exp_dir)) {
-                        std::string ename = ReadRemoteAsciiZ(proc, base + exp_dir.Name);
-                        if (!ename.empty() && info.dll_name.empty()) {
-                            info.dll_name = ename;
-                        }
-                    }
-                }
-
-                const auto& dbg_dir_ref = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG];
-                if (info.dll_name.empty() && dbg_dir_ref.VirtualAddress > 0 && dbg_dir_ref.Size >= sizeof(IMAGE_DEBUG_DIRECTORY)) {
-                    IMAGE_DEBUG_DIRECTORY dd{};
-                    SIZE_T dg = 0;
-                    if (ReadProcessMemory(proc, reinterpret_cast<LPCVOID>(base + dbg_dir_ref.VirtualAddress), &dd, sizeof(dd), &dg) &&
-                        dg == sizeof(dd) && dd.Type == IMAGE_DEBUG_TYPE_CODEVIEW && dd.AddressOfRawData > 0) {
-                        uint8_t cv[300]{};
-                        SIZE_T cg = 0;
-                        if (ReadProcessMemory(proc, reinterpret_cast<LPCVOID>(base + dd.AddressOfRawData), cv, sizeof(cv), &cg) &&
-                            cg > 25 && std::memcmp(cv, "RSDS", 4) == 0) {
-                            std::string pdb(reinterpret_cast<const char*>(cv + 24), cg - 24);
-                            auto nul = pdb.find('\0');
-                            if (nul != std::string::npos) pdb.resize(nul);
-                            if (!pdb.empty()) {
-                                info.dll_name = WideToUtf8(fs::path(Utf8ToWide(pdb)).filename().wstring());
-                            }
+            const auto& dbg_dir_ref = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG];
+            if (info.dll_name.empty() && dbg_dir_ref.VirtualAddress > 0 && dbg_dir_ref.Size >= sizeof(IMAGE_DEBUG_DIRECTORY)) {
+                IMAGE_DEBUG_DIRECTORY dd{};
+                SIZE_T dg = 0;
+                if (ReadProcessMemory(proc, reinterpret_cast<LPCVOID>(base + dbg_dir_ref.VirtualAddress), &dd, sizeof(dd), &dg) &&
+                    dg == sizeof(dd) && dd.Type == IMAGE_DEBUG_TYPE_CODEVIEW && dd.AddressOfRawData > 0) {
+                    uint8_t cv[300]{};
+                    SIZE_T cg = 0;
+                    if (ReadProcessMemory(proc, reinterpret_cast<LPCVOID>(base + dd.AddressOfRawData), cv, sizeof(cv), &cg) &&
+                        cg > 25 && std::memcmp(cv, "RSDS", 4) == 0) {
+                        std::string pdb(reinterpret_cast<const char*>(cv + 24), cg - 24);
+                        auto nul = pdb.find('\0');
+                        if (nul != std::string::npos) pdb.resize(nul);
+                        if (!pdb.empty()) {
+                            info.dll_name = WideToUtf8(fs::path(Utf8ToWide(pdb)).filename().wstring());
                         }
                     }
                 }
@@ -783,19 +797,6 @@ void ScanExternalHandlesToMc(
     for (const auto& mc : ctx.mc_instances) mc_pids.insert(mc.mc_pid);
 
     std::set<DWORD> flagged_owners;
-    for (ULONG_PTR i = 0; i < info->NumberOfHandles; ++i) {
-        const auto& h = info->Handles[i];
-        if (h.ObjectTypeIndex != proc_obj_type) continue;
-        if ((h.GrantedAccess & (PROCESS_VM_READ | PROCESS_VM_WRITE)) == 0) continue;
-
-        DWORD owner_pid = static_cast<DWORD>(h.UniqueProcessId);
-        if (owner_pid <= 4 || owner_pid == ctx.self_pid || mc_pids.count(owner_pid) || flagged_owners.count(owner_pid)) continue;
-
-        // Open owner handle to check if its process handle targets Minecraft? No, SystemExtendedHandleInformation
-        // lists Object pointer; match Object pointer against a read-only handle we open to Minecraft!
-        // Wait: match Object pointer directly using our own handle to MC!
-        (void)h;
-    }
 
     // Resolve the kernel Object pointer for each target Minecraft PID using our own PROCESS_QUERY_LIMITED_INFORMATION handle
     std::unordered_map<PVOID, DWORD> mc_obj_to_pid;
@@ -861,14 +862,23 @@ void ScanExternalHandlesToMc(
         char acc_hex[24]{};
         std::snprintf(acc_hex, sizeof(acc_hex), "0x%08lX", h.GrantedAccess);
 
+        bool has_write_or_inject = (h.GrantedAccess & (PROCESS_VM_WRITE | PROCESS_CREATE_THREAD | PROCESS_VM_OPERATION)) != 0;
+        bool drop_loc = IsHighRiskDropLocation(pl);
+        bool sus_kw = HasSuspiciousExeKeyword(pl);
+        bool packed = HasPackedSectionOnDisk(wp);
+        bool is_high_risk = has_write_or_inject || drop_loc || sus_kw || packed;
+
         Finding f;
         f.module = "Injection";
-        f.signature_id = "inj_external_vm_handle";
-        f.name = "External Process Holding Memory Handle to Minecraft: " + WideToUtf8(fs::path(wp).filename().wstring());
-        f.severity = Severity::Detected;
-        f.confidence = 94;
+        f.signature_id = has_write_or_inject ? "inj_external_vm_handle" : "inj_external_vm_read_handle";
+        f.name = (has_write_or_inject ? "External Process Holding Write/Inject Handle to Minecraft: "
+                                      : "External Process Holding Read Handle to Minecraft: ") +
+                 WideToUtf8(fs::path(wp).filename().wstring());
+        f.severity = is_high_risk ? Severity::Detected : Severity::Suspicious;
+        f.confidence = has_write_or_inject ? 92 : (is_high_risk ? 88 : 72);
         f.evidence = "External PID " + std::to_string(owner_pid) + " holds " + acc_hex +
-            " (VM_READ/VM_WRITE) handle to MC PID " + std::to_string(mit->second) +
+            (has_write_or_inject ? " (VM_WRITE/INJECT)" : " (VM_READ)") +
+            " handle to MC PID " + std::to_string(mit->second) +
             " | Path: " + p8 + (signer.empty() ? " (unsigned)" : (" (signer: " + signer + ")"));
         f.timestamp = now_str;
         report.findings.push_back(std::move(f));
@@ -1195,8 +1205,8 @@ void InspectJavawPreviouslyInjectedDlls(
         std::vector<uint8_t> pf_data;
         if (raw.size() >= 8 && raw[0] == 'M' && raw[1] == 'A' && raw[2] == 'M' && raw[3] == 0x04) {
             if (!fn_ws || !fn_decomp) continue;
-            uint32_t uncomp_sz = *reinterpret_cast<const uint32_t*>(raw.data() + 4);
-            if (uncomp_sz == 0 || uncomp_sz > 16 * 1024 * 1024) continue;
+            uint32_t uncomp_sz = 0;
+            if (!ReadLe(raw.data(), raw.size(), 4, uncomp_sz) || uncomp_sz == 0 || uncomp_sz > 16 * 1024 * 1024) continue;
             ULONG ws_buf = 0, ws_frag = 0;
             constexpr USHORT kXpressHuff = 4;
             if (fn_ws(kXpressHuff, &ws_buf, &ws_frag) != 0) continue;
@@ -1213,30 +1223,38 @@ void InspectJavawPreviouslyInjectedDlls(
         }
 
         if (pf_data.size() < 0xD4 || std::memcmp(pf_data.data() + 4, "SCCA", 4) != 0) continue;
-        std::wstring exe_w(reinterpret_cast<const wchar_t*>(pf_data.data() + 0x10), 29);
+        wchar_t exe_buf[29]{};
+        std::memcpy(exe_buf, pf_data.data() + 0x10, sizeof(exe_buf));
+        std::wstring exe_w(exe_buf, 29);
         auto nul = exe_w.find(L'\0');
         if (nul != std::wstring::npos) exe_w.resize(nul);
         std::string exe_low = ToLowerAscii(WideToUtf8(exe_w));
         if (exe_low != "javaw.exe" && !(allow_java_exe && exe_low == "java.exe")) continue;
 
-        uint32_t version = *reinterpret_cast<const uint32_t*>(pf_data.data());
+        uint32_t version = 0;
+        if (!ReadLe(pf_data.data(), pf_data.size(), 0, version)) continue;
         uint64_t pf_run_sec = 0;
         size_t max_runs = (version >= 26 && pf_data.size() >= 0xC0) ? 8 : 1;
         for (size_t r = 0; r < max_runs; ++r) {
             FILETIME ft{};
-            std::memcpy(&ft, pf_data.data() + 0x80 + r * sizeof(FILETIME), sizeof(FILETIME));
+            if (!ReadLe(pf_data.data(), pf_data.size(), 0x80 + r * sizeof(FILETIME), ft)) break;
             uint64_t s = FileTimeToUnixSeconds(ft);
             if (s > pf_run_sec) pf_run_sec = s;
         }
         if (pf_run_sec == 0) continue;
         if (ctx.boot_utc_sec > 0 && pf_run_sec < ctx.boot_utc_sec) continue;
 
-        uint32_t str_off = *reinterpret_cast<const uint32_t*>(pf_data.data() + 0x64);
-        uint32_t str_len = *reinterpret_cast<const uint32_t*>(pf_data.data() + 0x68);
+        uint32_t str_off = 0, str_len = 0;
+        if (!ReadLe(pf_data.data(), pf_data.size(), 0x64, str_off) ||
+            !ReadLe(pf_data.data(), pf_data.size(), 0x68, str_len)) {
+            continue;
+        }
         if (str_off >= pf_data.size() || str_len < 4 || str_len > pf_data.size() - str_off) continue;
 
-        const wchar_t* wp = reinterpret_cast<const wchar_t*>(pf_data.data() + str_off);
         size_t total_wchars = str_len / sizeof(wchar_t);
+        std::wstring sec_c(total_wchars, L'\0');
+        std::memcpy(sec_c.data(), pf_data.data() + str_off, total_wchars * sizeof(wchar_t));
+        const wchar_t* wp = sec_c.data();
         size_t i = 0;
         while (i < total_wchars) {
             size_t start = i;

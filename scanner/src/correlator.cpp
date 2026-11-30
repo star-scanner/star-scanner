@@ -1,6 +1,7 @@
 #include "star/correlator.hpp"
 #include "star/win_utils.hpp"
 #include <algorithm>
+#include <charconv>
 #include <set>
 #include <sstream>
 #include <utility>
@@ -8,6 +9,12 @@
 namespace star {
 
 namespace {
+int ParseSafeVersionInt(const std::string& digits) {
+    int val = 0;
+    auto res = std::from_chars(digits.data(), digits.data() + digits.size(), val);
+    return (res.ec == std::errc{}) ? val : 0;
+}
+
 std::vector<int> ParseVersionParts(const std::string& v) {
     std::vector<int> parts;
     std::string cur;
@@ -15,13 +22,13 @@ std::vector<int> ParseVersionParts(const std::string& v) {
         if (c >= '0' && c <= '9') {
             cur.push_back(c);
         } else if (c == '.' && !cur.empty()) {
-            parts.push_back(std::stoi(cur));
+            parts.push_back(ParseSafeVersionInt(cur));
             cur.clear();
         } else if (!cur.empty()) {
             break;
         }
     }
-    if (!cur.empty()) parts.push_back(std::stoi(cur));
+    if (!cur.empty()) parts.push_back(ParseSafeVersionInt(cur));
     while (parts.size() < 3) parts.push_back(0);
     return parts;
 }
