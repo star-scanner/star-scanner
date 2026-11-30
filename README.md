@@ -2,7 +2,7 @@
   <img src="star_emoji.png" alt="Star Scanner" width="84" height="84" />
   <h1>Star Scanner</h1>
   <p><strong>Open-Source, Read-Only Windows Screenshare Forensics for Minecraft Java Edition</strong></p>
-  <p>C++20 &middot; Win32 / Direct2D &middot; Zero Network Uploads &middot; Offline HTML Report &middot; MIT Licensed</p>
+  <p>C++20 &middot; Win32 / Direct2D &middot; Zero Network Uploads &middot; Offline HTML Report &middot; AGPL-3.0 Licensed</p>
 </div>
 
 ---
@@ -109,4 +109,4 @@ python scripts/run_corpus.py
 
 ## License
 
-Released under the [MIT License](LICENSE).
+Released under the [GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE).
