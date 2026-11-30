@@ -1,0 +1,326 @@
+#include "star/modules.hpp"
+#include "star/crypto_sigs.hpp"
+#include "star/win_utils.hpp"
+#include <windows.h>
+#include <tlhelp32.h>
+#include <winternl.h>
+#include <algorithm>
+#include <filesystem>
+#include <vector>
+
+namespace star {
+
+namespace {
+namespace fs = std::filesystem;
+
+using FnNtQueryInformationProcess = NTSTATUS(NTAPI*)(HANDLE, PROCESSINFOCLASS, PVOID, ULONG, PULONG);
+constexpr PROCESSINFOCLASS kProcessCommandLineInformation = static_cast<PROCESSINFOCLASS>(60);
+
+bool ReadRemoteUnicodeString(HANDLE proc, const UNICODE_STRING& us, std::wstring& out) {
+    if (us.Length == 0 || !us.Buffer) return false;
+    out.resize(us.Length / sizeof(wchar_t));
+    SIZE_T read = 0;
+    if (!ReadProcessMemory(proc, us.Buffer, out.data(), us.Length, &read) || read == 0) {
+        out.clear();
+        return false;
+    }
+    out.resize(read / sizeof(wchar_t));
+    return true;
+}
+
+bool GetProcessCommandLine(DWORD pid, std::string& out_cmd, std::string& out_exe_path, uint64_t& out_start_sec) {
+    out_cmd.clear();
+    out_exe_path.clear();
+    out_start_sec = 0;
+
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    auto fn = ntdll ? reinterpret_cast<FnNtQueryInformationProcess>(GetProcAddress(ntdll, "NtQueryInformationProcess")) : nullptr;
+
+    // Primary path: PROCESS_QUERY_LIMITED_INFORMATION + ProcessCommandLineInformation (handles >32KB command lines)
+    UniqueHandle qlim(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
+    if (qlim.valid()) {
+        FILETIME ct{}, et{}, kt{}, ut{};
+        if (GetProcessTimes(qlim.get(), &ct, &et, &kt, &ut)) {
+            out_start_sec = FileTimeToUnixSeconds(ct);
+        }
+        wchar_t exe_buf[MAX_PATH * 2]{};
+        DWORD exe_len = MAX_PATH * 2;
+        if (QueryFullProcessImageNameW(qlim.get(), 0, exe_buf, &exe_len)) {
+            out_exe_path = WideToUtf8(std::wstring(exe_buf, exe_len));
+        }
+
+        if (fn) {
+            ULONG needed = 4096;
+            std::vector<uint8_t> buf(needed);
+            NTSTATUS st = fn(qlim.get(), kProcessCommandLineInformation, buf.data(), needed, &needed);
+            if ((st == static_cast<NTSTATUS>(0xC0000004L) || st == static_cast<NTSTATUS>(0xC0000023L)) && needed > 0 && needed < 1024 * 1024) {
+                buf.resize(needed + 64);
+                st = fn(qlim.get(), kProcessCommandLineInformation, buf.data(), static_cast<ULONG>(buf.size()), &needed);
+            }
+            if (st == 0 && buf.size() >= sizeof(UNICODE_STRING)) {
+                const auto* us = reinterpret_cast<const UNICODE_STRING*>(buf.data());
+                if (us->Length > 0 && us->Buffer) {
+                    out_cmd = WideToUtf8(std::wstring(us->Buffer, us->Length / sizeof(wchar_t)));
+                    return true;
+                }
+            }
+        }
+    }
+
+    // Fallback path: PEB CommandLine read via PROCESS_QUERY_INFORMATION | PROCESS_VM_READ (full USHORT up to 65534 bytes)
+    UniqueHandle proc(OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid));
+    if (!proc.valid()) return false;
+
+    if (out_start_sec == 0) {
+        FILETIME ct{}, et{}, kt{}, ut{};
+        if (GetProcessTimes(proc.get(), &ct, &et, &kt, &ut)) {
+            out_start_sec = FileTimeToUnixSeconds(ct);
+        }
+    }
+    if (!fn) return false;
+
+    PROCESS_BASIC_INFORMATION pbi{};
+    ULONG ret = 0;
+    if (fn(proc.get(), ProcessBasicInformation, &pbi, sizeof(pbi), &ret) != 0 || !pbi.PebBaseAddress) {
+        return false;
+    }
+
+    PEB peb{};
+    SIZE_T bytes_read = 0;
+    if (!ReadProcessMemory(proc.get(), pbi.PebBaseAddress, &peb, sizeof(peb), &bytes_read) || !peb.ProcessParameters) {
+        return false;
+    }
+
+    RTL_USER_PROCESS_PARAMETERS params{};
+    if (!ReadProcessMemory(proc.get(), peb.ProcessParameters, &params, sizeof(params), &bytes_read)) {
+        return false;
+    }
+
+    std::wstring wcmd;
+    if (!ReadRemoteUnicodeString(proc.get(), params.CommandLine, wcmd)) return false;
+    out_cmd = WideToUtf8(wcmd);
+    return true;
+}
+
+std::vector<std::string> SplitArgs(const std::string& cmd) {
+    std::vector<std::string> args;
+    std::string cur;
+    bool in_quote = false;
+    for (char c : cmd) {
+        if (c == '"') {
+            in_quote = !in_quote;
+        } else if (!in_quote && (c == ' ' || c == '\t')) {
+            if (!cur.empty()) {
+                args.push_back(cur);
+                cur.clear();
+            }
+        } else {
+            cur.push_back(c);
+        }
+    }
+    if (!cur.empty()) args.push_back(cur);
+    return args;
+}
+
+std::string DetectLauncher(const std::string& cmd_lower, const std::string& game_dir_lower, const std::string& exe_lower) {
+    auto has_dir = [&](const char* needle) {
+        return game_dir_lower.find(needle) != std::string::npos ||
+               exe_lower.find(needle) != std::string::npos;
+    };
+    // Check gameDir and executable path FIRST so mod jars on classpath never misidentify launcher
+    if (has_dir("\\.dawn\\") || has_dir("/dawn/")) return "Dawn Client";
+    if (has_dir("\\.feather\\") || has_dir("/feather/")) return "Feather Client";
+    if (has_dir("\\modrinthapp\\") || has_dir("/modrinthapp/")) return "Modrinth App";
+    if (has_dir("\\.lunarclient\\") || has_dir("/.lunarclient/")) return "Lunar Client";
+    if (has_dir("\\badlion") || has_dir("/badlion")) return "Badlion Client";
+    if (has_dir("\\prismlauncher\\") || has_dir("/prismlauncher/")) return "Prism Launcher";
+    if (has_dir("\\multimc\\") || has_dir("/multimc/")) return "MultiMC";
+    if (has_dir("\\curseforge\\") || has_dir("/curseforge/")) return "CurseForge";
+    if (has_dir("\\atlauncher\\") || has_dir("/atlauncher/")) return "ATLauncher";
+    if (has_dir("\\sklauncher\\") || has_dir("/sklauncher/")) return "SKlauncher";
+
+    // Fallback to command-line tokens
+    if (cmd_lower.find("modrinth") != std::string::npos) return "Modrinth App";
+    if (cmd_lower.find("lunar") != std::string::npos) return "Lunar Client";
+    if (cmd_lower.find("badlion") != std::string::npos) return "Badlion Client";
+    if (cmd_lower.find("fabric") != std::string::npos) return "Fabric (Vanilla Launcher)";
+    if (cmd_lower.find("neoforge") != std::string::npos) return "NeoForge";
+    if (cmd_lower.find("forge") != std::string::npos) return "Forge";
+    return "Vanilla Launcher";
+}
+
+bool IsAllowlistedAgent(const std::string& agent_arg, const DecryptedMetadata& meta) {
+    std::string lower = ToLowerAscii(agent_arg);
+    if (lower.find("feather") != std::string::npos ||
+        lower.find("dawn") != std::string::npos ||
+        lower.find("lunar") != std::string::npos ||
+        lower.find("badlion") != std::string::npos ||
+        lower.find("modrinth") != std::string::npos ||
+        lower.find("jetbrains") != std::string::npos ||
+        lower.find("jdwp") != std::string::npos) {
+        return true;
+    }
+    size_t colon = agent_arg.find(':');
+    if (colon != std::string::npos) {
+        std::string path_part = agent_arg.substr(colon + 1);
+        size_t eq = path_part.find('=');
+        if (eq != std::string::npos) path_part = path_part.substr(0, eq);
+        std::wstring wp = Utf8ToWide(path_part);
+        std::string signer;
+        if (VerifyAuthenticodeSigner(wp, signer)) {
+            std::string sl = ToLowerAscii(signer);
+            for (const auto& allowed : meta.allowlist_signers) {
+                if (sl.find(ToLowerAscii(allowed)) != std::string::npos) return true;
+            }
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+std::vector<EnvironmentInfo> DiscoverMinecraftInstances(const ScanContext& ctx, std::vector<std::string>* out_notes) {
+    std::vector<EnvironmentInfo> found;
+    if (ctx.is_elevated) EnableDebugPrivilege();
+
+    UniqueHandle snap(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
+    if (!snap.valid()) {
+        if (out_notes) out_notes->push_back("Environment: CreateToolhelp32Snapshot failed.");
+        return found;
+    }
+
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    if (!Process32FirstW(snap.get(), &pe)) return found;
+
+    uint64_t now_sec = GetCurrentUnixSeconds();
+
+    do {
+        std::string exe_lower = ToLowerAscii(WideToUtf8(pe.szExeFile));
+        if (exe_lower != "javaw.exe" && exe_lower != "java.exe") continue;
+
+        std::string cmd, exe_path;
+        uint64_t start_sec = 0;
+        if (!GetProcessCommandLine(pe.th32ProcessID, cmd, exe_path, start_sec)) {
+            if (out_notes) {
+                out_notes->push_back("Java PID " + std::to_string(pe.th32ProcessID) + " (" + exe_lower + ") could not be queried (access denied).");
+            }
+            continue;
+        }
+
+        std::string cmd_lower = ToLowerAscii(cmd);
+        bool is_mc = (cmd_lower.find("minecraft") != std::string::npos) ||
+                     (cmd_lower.find("net.minecraft") != std::string::npos) ||
+                     (cmd_lower.find("--assetindex") != std::string::npos) ||
+                     (cmd_lower.find("--gamedir") != std::string::npos) ||
+                     (cmd_lower.find("net.fabricmc") != std::string::npos) ||
+                     (cmd_lower.find("cpw.mods.bootstraplauncher") != std::string::npos);
+        if (!is_mc) continue;
+
+        EnvironmentInfo env;
+        env.mc_pid = pe.th32ProcessID;
+        env.mc_start_utc_sec = start_sec;
+        env.start_time_str = FormatLocalTime(start_sec) + " (" + FormatUptimeDuration(start_sec, now_sec) + ")";
+
+        auto args = SplitArgs(cmd);
+        for (size_t i = 0; i < args.size(); ++i) {
+            const std::string& a = args[i];
+            if (a == "--username" && i + 1 < args.size()) {
+                env.account_name = args[++i];
+            } else if (a == "--version" && i + 1 < args.size()) {
+                env.mc_version = args[++i];
+            } else if (a == "--assetIndex" && i + 1 < args.size() && env.mc_version.empty()) {
+                env.mc_version = args[++i];
+            } else if (a == "--gameDir" && i + 1 < args.size()) {
+                env.game_dir = args[++i];
+            } else if (!a.empty() && a[0] == '-') {
+                if (env.jvm_args.size() < 48) env.jvm_args.push_back(a);
+            }
+        }
+
+        if (env.account_name.empty()) env.account_name = "Unknown Account";
+        if (env.game_dir.empty()) {
+            std::string appdata_mc = ExpandEnvVarsUtf8(L"%APPDATA%\\.minecraft");
+            if (!appdata_mc.empty()) env.game_dir = appdata_mc;
+        }
+
+        if (!env.game_dir.empty()) {
+            std::error_code ec;
+            fs::path gd = fs::path(Utf8ToWide(env.game_dir));
+            fs::path mp = gd / L"mods";
+            fs::path vp = gd / L"versions";
+            if (fs::exists(mp, ec)) env.mods_dir = WideToUtf8(mp.wstring());
+            if (fs::exists(vp, ec)) env.versions_dir = WideToUtf8(vp.wstring());
+        }
+
+        env.launcher = DetectLauncher(cmd_lower, ToLowerAscii(env.game_dir), ToLowerAscii(exe_path));
+        found.push_back(std::move(env));
+    } while (Process32NextW(snap.get(), &pe));
+
+    return found;
+}
+
+void RunEnvironmentModule(ScanContext& ctx, ScanReport& report) {
+    std::vector<std::string> notes;
+    auto all = DiscoverMinecraftInstances(ctx, &notes);
+    for (const auto& n : notes) report.notes.push_back(n);
+
+    if (ctx.selected_mc_pid != 0) {
+        ctx.mc_instances.clear();
+        for (const auto& inst : all) {
+            if (inst.mc_pid == ctx.selected_mc_pid) {
+                ctx.mc_instances.push_back(inst);
+                break;
+            }
+        }
+        if (ctx.mc_instances.empty() && !all.empty()) {
+            report.notes.push_back("Selected Minecraft PID " + std::to_string(ctx.selected_mc_pid) + " closed before scan; falling back to open instance.");
+            ctx.mc_instances.push_back(all.front());
+        }
+    } else {
+        ctx.mc_instances = std::move(all);
+    }
+
+    DecryptedMetadata meta = LoadMetadataAllowlists();
+
+    for (const auto& env : ctx.mc_instances) {
+        for (const auto& a : env.jvm_args) {
+            std::string al = ToLowerAscii(a);
+            if (al.rfind("-javaagent:", 0) == 0 || al.rfind("-agentpath:", 0) == 0 || al.rfind("-agentlib:", 0) == 0) {
+                if (!IsAllowlistedAgent(a, meta)) {
+                    Finding f;
+                    f.module = "Environment";
+                    f.signature_id = "env_unknown_javaagent";
+                    f.name = "Unknown JVM Agent Flag";
+                    f.severity = Severity::Suspicious;
+                    f.confidence = 75;
+                    f.evidence = "PID " + std::to_string(env.mc_pid) + " (" + env.account_name + ") launched with non-allowlisted agent: " + a;
+                    f.timestamp = FormatLocalIso(env.mc_start_utc_sec ? env.mc_start_utc_sec : ctx.scan_start_utc_sec);
+                    f.timestamp_unix = env.mc_start_utc_sec;
+                    report.findings.push_back(std::move(f));
+                }
+            }
+        }
+
+        Finding info_f;
+        info_f.module = "Environment";
+        info_f.signature_id = "env_mc_instance";
+        info_f.name = "Scanned Minecraft Instance: " + env.account_name + " (" + env.launcher + ")";
+        info_f.severity = Severity::Info;
+        info_f.confidence = 100;
+        info_f.evidence = "PID " + std::to_string(env.mc_pid) +
+            " | Account: " + env.account_name +
+            " | Launcher: " + env.launcher +
+            " | Version: " + (env.mc_version.empty() ? "unknown" : env.mc_version) +
+            " | Started: " + env.start_time_str +
+            (env.mods_dir.empty() ? "" : (" | Mods Folder: " + env.mods_dir));
+        info_f.timestamp = FormatLocalIso(env.mc_start_utc_sec ? env.mc_start_utc_sec : ctx.scan_start_utc_sec);
+        report.findings.push_back(std::move(info_f));
+    }
+
+    if (ctx.mc_instances.empty()) {
+        report.notes.push_back("No running Minecraft Java instance detected; memory, injection, and active mod-folder checks skipped.");
+    }
+}
+
+} // namespace star

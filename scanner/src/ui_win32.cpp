@@ -1,0 +1,845 @@
+#include "star/ui_win32.hpp"
+#include "star/html_report.hpp"
+#include "star/modules.hpp"
+#include "star/win_utils.hpp"
+#include "generated/app_icon_alpha.hpp"
+#include <d2d1.h>
+#include <dwrite.h>
+#include <dwmapi.h>
+#include <shellapi.h>
+#include <wrl/client.h>
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace star {
+
+namespace {
+
+using Microsoft::WRL::ComPtr;
+
+constexpr int kWinW = 480;
+constexpr int kWinH = 352;
+constexpr float kTitleBarH = 48.0f;
+
+// Deep obsidian + translucent frosted glass + refined cool-silver glow palette
+const D2D1_COLOR_F kBgDark      = D2D1::ColorF(0.024f, 0.027f, 0.039f, 1.0f); // #06070A
+const D2D1_COLOR_F kHeaderBg    = D2D1::ColorF(0.039f, 0.047f, 0.071f, 0.84f);
+const D2D1_COLOR_F kSurface     = D2D1::ColorF(0.051f, 0.063f, 0.094f, 0.84f);
+const D2D1_COLOR_F kSurfaceHov  = D2D1::ColorF(0.082f, 0.098f, 0.145f, 0.92f);
+const D2D1_COLOR_F kBorder      = D2D1::ColorF(1.000f, 1.000f, 1.000f, 0.09f);
+const D2D1_COLOR_F kBorderHi    = D2D1::ColorF(1.000f, 1.000f, 1.000f, 0.26f);
+const D2D1_COLOR_F kTopSheen    = D2D1::ColorF(0.860f, 0.920f, 1.000f, 0.16f);
+const D2D1_COLOR_F kGridLine    = D2D1::ColorF(1.000f, 1.000f, 1.000f, 0.052f);
+const D2D1_COLOR_F kGridDot     = D2D1::ColorF(1.000f, 1.000f, 1.000f, 0.14f);
+const D2D1_COLOR_F kTrack       = D2D1::ColorF(1.000f, 1.000f, 1.000f, 0.09f);
+const D2D1_COLOR_F kAccent      = D2D1::ColorF(1.000f, 1.000f, 1.000f, 1.0f); // #FFFFFF
+const D2D1_COLOR_F kAccentHover = D2D1::ColorF(0.910f, 0.935f, 0.985f, 1.0f);
+const D2D1_COLOR_F kAccentAura  = D2D1::ColorF(0.820f, 0.895f, 1.000f, 0.14f);
+const D2D1_COLOR_F kTextPrimary = D2D1::ColorF(0.953f, 0.957f, 0.965f, 1.0f); // #F3F4F6
+const D2D1_COLOR_F kTextMuted   = D2D1::ColorF(0.580f, 0.639f, 0.722f, 1.0f); // #94A3B8
+const D2D1_COLOR_F kRedClose    = D2D1::ColorF(0.937f, 0.267f, 0.267f, 1.0f);
+
+enum class UiScreen {
+    Consent,
+    Scanning
+};
+
+struct UiState {
+    HINSTANCE hinst = nullptr;
+    HWND hwnd = nullptr;
+    UiScreen screen = UiScreen::Consent;
+
+    ScanContext ctx;
+    ScanReport report;
+    std::wstring saved_report_path;
+    std::vector<EnvironmentInfo> detected_instances;
+    int selected_idx = 0;
+
+    ComPtr<ID2D1Factory> d2d_factory;
+    ComPtr<ID2D1HwndRenderTarget> d2d_rt;
+    ComPtr<ID2D1Bitmap> icon_bmp;
+    ComPtr<ID2D1StrokeStyle> round_stroke;
+    ComPtr<ID2D1RadialGradientBrush> grid_vignette;
+    ComPtr<ID2D1RadialGradientBrush> top_sheen_brush;
+    ComPtr<ID2D1RadialGradientBrush> cursor_glow;
+    ComPtr<IDWriteFactory> dw_factory;
+    ComPtr<IDWriteTextFormat> fmt_brand;
+    ComPtr<IDWriteTextFormat> fmt_pct;
+    ComPtr<IDWriteTextFormat> fmt_h2;
+    ComPtr<IDWriteTextFormat> fmt_body;
+    ComPtr<IDWriteTextFormat> fmt_mono;
+
+    float anim_time = 0.0f;
+    float mouse_x = static_cast<float>(kWinW) * 0.5f;
+    float mouse_y = static_cast<float>(kWinH) * 0.5f;
+    float glow_x = static_cast<float>(kWinW) * 0.5f;
+    float glow_y = static_cast<float>(kWinH) * 0.5f;
+    float glow_alpha = 0.0f;
+    bool mouse_inside = false;
+    bool tracking_mouse = false;
+    float screen_enter_t = 1.0f;
+    float hover_primary_t = 0.0f;
+    float hover_refresh_t = 0.0f;
+    float hover_min_t = 0.0f;
+    float hover_close_t = 0.0f;
+    float row_hover_t[2] = { 0.0f, 0.0f };
+    float smooth_progress = 0.0f;
+    std::atomic<int> progress_pct{0};
+    std::mutex status_mtx;
+    std::string status_text = "Initializing...";
+    std::thread worker;
+    bool scan_done = false;
+
+    int hover_instance_idx = -1;
+    bool hover_primary = false;
+    bool hover_secondary = false;
+    bool hover_refresh = false;
+    bool hover_min = false;
+    bool hover_close = false;
+
+    D2D1_RECT_F btn_min{ static_cast<float>(kWinW) - 72.0f, 10.0f, static_cast<float>(kWinW) - 42.0f, 38.0f };
+    D2D1_RECT_F btn_close{ static_cast<float>(kWinW) - 38.0f, 10.0f, static_cast<float>(kWinW) - 8.0f, 38.0f };
+    D2D1_RECT_F btn_refresh{ static_cast<float>(kWinW) - 100.0f, 62.0f, static_cast<float>(kWinW) - 24.0f, 88.0f };
+
+    D2D1_RECT_F btn_consent_start{ 24.0f, static_cast<float>(kWinH) - 86.0f, static_cast<float>(kWinW) - 24.0f, static_cast<float>(kWinH) - 44.0f };
+    D2D1_RECT_F btn_consent_cancel{ static_cast<float>(kWinW) * 0.5f - 48.0f, static_cast<float>(kWinH) - 36.0f, static_cast<float>(kWinW) * 0.5f + 48.0f, static_cast<float>(kWinH) - 12.0f };
+
+    std::vector<D2D1_RECT_F> instance_rects;
+};
+
+constexpr UINT WM_SCAN_PROGRESS = WM_APP + 1;
+constexpr UINT WM_SCAN_FINISHED = WM_APP + 2;
+constexpr UINT_PTR kAnimTimerId = 1001;
+
+bool HitD2D(const D2D1_RECT_F& r, float x, float y) {
+    return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+}
+
+void FillRect(ID2D1RenderTarget* rt, const D2D1_RECT_F& r, D2D1_COLOR_F fill) {
+    ComPtr<ID2D1SolidColorBrush> fb;
+    rt->CreateSolidColorBrush(fill, &fb);
+    rt->FillRectangle(r, fb.Get());
+}
+
+void FillRoundedRect(ID2D1RenderTarget* rt, const D2D1_RECT_F& r, float rad, D2D1_COLOR_F fill) {
+    ComPtr<ID2D1SolidColorBrush> fb;
+    rt->CreateSolidColorBrush(fill, &fb);
+    rt->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), fb.Get());
+}
+
+void DrawRoundedRectBorder(ID2D1RenderTarget* rt, const D2D1_RECT_F& r, float rad, D2D1_COLOR_F border, float bw = 1.0f) {
+    ComPtr<ID2D1SolidColorBrush> bp;
+    rt->CreateSolidColorBrush(border, &bp);
+    rt->DrawRoundedRectangle(D2D1::RoundedRect(r, rad, rad), bp.Get(), bw);
+}
+
+void DrawRectBorder(ID2D1RenderTarget* rt, const D2D1_RECT_F& r, D2D1_COLOR_F border, float bw = 1.0f) {
+    ComPtr<ID2D1SolidColorBrush> bp;
+    rt->CreateSolidColorBrush(border, &bp);
+    rt->DrawRectangle(r, bp.Get(), bw);
+}
+
+void DrawLine(ID2D1RenderTarget* rt, float x1, float y1, float x2, float y2, D2D1_COLOR_F col, float w = 1.0f) {
+    ComPtr<ID2D1SolidColorBrush> bp;
+    rt->CreateSolidColorBrush(col, &bp);
+    rt->DrawLine(D2D1::Point2F(x1, y1), D2D1::Point2F(x2, y2), bp.Get(), w);
+}
+
+void DrawD2DText(ID2D1RenderTarget* rt, IDWriteTextFormat* fmt, const std::string& text, const D2D1_RECT_F& r,
+                 D2D1_COLOR_F col, DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING,
+                 DWRITE_PARAGRAPH_ALIGNMENT valign = DWRITE_PARAGRAPH_ALIGNMENT_NEAR) {
+    std::wstring w = Utf8ToWide(text);
+    ComPtr<ID2D1SolidColorBrush> tb;
+    rt->CreateSolidColorBrush(col, &tb);
+    fmt->SetTextAlignment(align);
+    fmt->SetParagraphAlignment(valign);
+    rt->DrawText(w.c_str(), static_cast<UINT32>(w.size()), fmt, r, tb.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+}
+
+void DrawButton(ID2D1RenderTarget* rt, IDWriteTextFormat* fmt, const D2D1_RECT_F& r,
+                D2D1_COLOR_F fill, D2D1_COLOR_F border, const std::string& text, D2D1_COLOR_F txt_col, float rad = 7.0f) {
+    if (fill.a > 0.0f) FillRoundedRect(rt, r, rad, fill);
+    if (border.a > 0.0f) DrawRoundedRectBorder(rt, r, rad, border, 1.0f);
+    DrawD2DText(rt, fmt, text, r, txt_col, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+}
+
+float CubicEaseInOut(float u) {
+    u = (std::max)(0.0f, (std::min)(1.0f, u));
+    return (u < 0.5f) ? (4.0f * u * u * u) : (1.0f - std::powf(-2.0f * u + 2.0f, 3.0f) * 0.5f);
+}
+
+// 5-chevron star matching the user's open-center < > star motif:
+// smoothly rotates and visibly trades places between opposite < and > chevrons.
+void DrawAnimatedChevronStar(UiState& st, float cx, float cy, float radius, float t, float alpha_scale = 1.0f, float stroke_w = 2.0f) {
+    auto* rt = st.d2d_rt.Get();
+    if (!rt) return;
+
+    constexpr float kPi = 3.14159265f;
+    constexpr float kTwoPi = 6.28318530f;
+    constexpr float kPhaseDur = 1.35f;
+    float cycle = std::fmod(t, kPhaseDur * 4.0f);
+    int ph = static_cast<int>(std::floor(cycle / kPhaseDur)) % 4;
+    float u = (cycle - ph * kPhaseDur) / kPhaseDur;
+    float e = CubicEaseInOut(u);
+
+    float global_spin = 0.0f;
+    float radial_breath = 1.0f;
+    if (ph == 0) {
+        global_spin = e * (kTwoPi / 5.0f);
+        radial_breath = 1.0f + 0.13f * std::sinf(u * kPi);
+    } else if (ph == 1) {
+        global_spin = (kTwoPi / 5.0f);
+        radial_breath = 1.0f + 0.06f * std::sinf(u * kPi);
+    } else if (ph == 2) {
+        global_spin = (kTwoPi / 5.0f) + e * (kTwoPi / 5.0f);
+        radial_breath = 1.0f - 0.08f * std::sinf(u * kPi);
+    } else {
+        global_spin = 2.0f * (kTwoPi / 5.0f);
+        radial_breath = 1.0f + 0.06f * std::sinf(u * kPi);
+    }
+
+    auto slot_angle = [&](int idx) -> float {
+        return -kPi * 0.5f + global_spin + static_cast<float>(idx) * (kTwoPi / 5.0f);
+    };
+
+    float anc_x[5]{}, anc_y[5]{}, orient[5]{};
+    float r_anc = radius * 0.72f * radial_breath;
+    for (int k = 0; k < 5; ++k) {
+        float a = slot_angle(k);
+        anc_x[k] = cx + std::cosf(a) * r_anc;
+        anc_y[k] = cy + std::sinf(a) * r_anc;
+        orient[k] = a;
+    }
+
+    auto swap_pair = [&](int a_idx, int b_idx, float arc_dir) {
+        float ax = anc_x[a_idx], ay = anc_y[a_idx];
+        float bx = anc_x[b_idx], by = anc_y[b_idx];
+        float dx = bx - ax, dy = by - ay;
+        float len = std::sqrt(dx * dx + dy * dy);
+        float px = (len > 0.01f) ? (-dy / len) : 0.0f;
+        float py = (len > 0.01f) ? (dx / len) : 0.0f;
+        float bow = std::sinf(u * kPi) * radius * 0.34f * arc_dir;
+
+        anc_x[a_idx] = ax + dx * e + px * bow;
+        anc_y[a_idx] = ay + dy * e + py * bow;
+        anc_x[b_idx] = bx - dx * e - px * bow;
+        anc_y[b_idx] = by - dy * e - py * bow;
+
+        float oa = orient[a_idx];
+        float ob = orient[b_idx];
+        // Shortest-arc flip through +pi / target orientation while trading places
+        float da = ob - oa;
+        while (da > kPi) da -= kTwoPi;
+        while (da < -kPi) da += kTwoPi;
+        orient[a_idx] = oa + da * e;
+        orient[b_idx] = ob - da * e;
+    };
+
+    // Phase 1: left '<' (slot 4) and right '>' (slot 1) trade places!
+    if (ph == 1) swap_pair(1, 4, 1.0f);
+    // Phase 3: lower-right (slot 2) and lower-left (slot 3) trade places!
+    if (ph == 3) swap_pair(2, 3, -1.0f);
+
+    ComPtr<ID2D1SolidColorBrush> halo_b, core_b;
+    rt->CreateSolidColorBrush(D2D1::ColorF(0.83f, 0.90f, 1.0f, 0.16f * alpha_scale), &halo_b);
+    rt->CreateSolidColorBrush(D2D1::ColorF(1.00f, 1.00f, 1.0f, 0.96f * alpha_scale), &core_b);
+
+    float tip_off = radius * 0.32f;
+    float back_off = radius * 0.17f;
+    float wing_off = radius * 0.24f;
+    ID2D1StrokeStyle* ss = st.round_stroke.Get();
+
+    for (int k = 0; k < 5; ++k) {
+        float ux = std::cosf(orient[k]);
+        float uy = std::sinf(orient[k]);
+        float nx = -uy;
+        float ny = ux;
+
+        D2D1_POINT_2F tip{ anc_x[k] + ux * tip_off, anc_y[k] + uy * tip_off };
+        D2D1_POINT_2F lw{ anc_x[k] - ux * back_off - nx * wing_off, anc_y[k] - uy * back_off - ny * wing_off };
+        D2D1_POINT_2F rw{ anc_x[k] - ux * back_off + nx * wing_off, anc_y[k] - uy * back_off + ny * wing_off };
+
+        rt->DrawLine(lw, tip, halo_b.Get(), stroke_w * 2.4f, ss);
+        rt->DrawLine(tip, rw, halo_b.Get(), stroke_w * 2.4f, ss);
+        rt->DrawLine(lw, tip, core_b.Get(), stroke_w, ss);
+        rt->DrawLine(tip, rw, core_b.Get(), stroke_w, ss);
+    }
+
+    float c_pulse = 0.45f + 0.40f * std::sinf(t * 2.6f);
+    ComPtr<ID2D1SolidColorBrush> center_b;
+    rt->CreateSolidColorBrush(D2D1::ColorF(0.88f, 0.94f, 1.0f, c_pulse * alpha_scale), &center_b);
+    rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), stroke_w * 0.72f, stroke_w * 0.72f), center_b.Get());
+}
+
+void DrawGridBackground(UiState& st, float w, float h) {
+    auto* rt = st.d2d_rt.Get();
+    D2D1_RECT_F full{ 0.0f, 0.0f, w, h };
+
+    // Soft cool-silver glow rendered behind the grid lines so glass stays crisp
+    if (st.cursor_glow && st.glow_alpha > 0.01f) {
+        st.cursor_glow->SetCenter(D2D1::Point2F(st.glow_x, st.glow_y));
+        st.cursor_glow->SetOpacity(st.glow_alpha);
+        rt->FillRectangle(full, st.cursor_glow.Get());
+    }
+    if (st.top_sheen_brush) {
+        rt->FillRectangle(full, st.top_sheen_brush.Get());
+    }
+
+    ComPtr<ID2D1SolidColorBrush> line_b, dot_b;
+    rt->CreateSolidColorBrush(kGridLine, &line_b);
+    rt->CreateSolidColorBrush(kGridDot, &dot_b);
+
+    constexpr float kStep = 24.0f;
+    for (float x = kStep; x < w; x += kStep) {
+        rt->DrawLine(D2D1::Point2F(x, 0.0f), D2D1::Point2F(x, h), line_b.Get(), 1.0f);
+    }
+    for (float y = kStep; y < h; y += kStep) {
+        rt->DrawLine(D2D1::Point2F(0.0f, y), D2D1::Point2F(w, y), line_b.Get(), 1.0f);
+    }
+    for (float x = 48.0f; x < w; x += 48.0f) {
+        for (float y = 48.0f; y < h; y += 48.0f) {
+            float boost = 0.0f;
+            if (st.glow_alpha > 0.01f) {
+                float dx = x - st.glow_x;
+                float dy = y - st.glow_y;
+                float d2 = dx * dx + dy * dy;
+                if (d2 < 130.0f * 130.0f) {
+                    float f = 1.0f - (std::sqrt(d2) / 130.0f);
+                    boost = f * f * st.glow_alpha;
+                }
+            }
+            if (boost > 0.02f) {
+                ComPtr<ID2D1SolidColorBrush> lit_b;
+                rt->CreateSolidColorBrush(D2D1::ColorF(0.86f, 0.92f, 1.0f, 0.14f + 0.42f * boost), &lit_b);
+                rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x, y), 1.15f + 0.65f * boost, 1.15f + 0.65f * boost), lit_b.Get());
+            } else {
+                rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x, y), 1.15f, 1.15f), dot_b.Get());
+            }
+        }
+    }
+
+    if (st.grid_vignette) {
+        rt->FillRectangle(full, st.grid_vignette.Get());
+    }
+}
+
+bool InitGraphics(UiState& st, HWND hwnd) {
+    if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, st.d2d_factory.GetAddressOf()))) return false;
+    D2D1_RENDER_TARGET_PROPERTIES rtp = D2D1::RenderTargetProperties();
+    D2D1_HWND_RENDER_TARGET_PROPERTIES hrtp = D2D1::HwndRenderTargetProperties(
+        hwnd, D2D1::SizeU(static_cast<UINT32>(kWinW), static_cast<UINT32>(kWinH)));
+    if (FAILED(st.d2d_factory->CreateHwndRenderTarget(rtp, hrtp, &st.d2d_rt))) return false;
+    st.d2d_rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+
+    D2D1_STROKE_STYLE_PROPERTIES ssp = D2D1::StrokeStyleProperties(
+        D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND);
+    st.d2d_factory->CreateStrokeStyle(&ssp, nullptr, 0, &st.round_stroke);
+
+    // Build transparent premultiplied white bitmap from embedded alpha mask
+    {
+        std::vector<uint8_t> bgra(kAppIconSize * kAppIconSize * 4);
+        for (uint32_t i = 0; i < kAppIconSize * kAppIconSize; ++i) {
+            uint8_t a = kAppIconAlpha[i];
+            bgra[i * 4 + 0] = a; // B (255 * a / 255)
+            bgra[i * 4 + 1] = a; // G
+            bgra[i * 4 + 2] = a; // R
+            bgra[i * 4 + 3] = a; // A
+        }
+        D2D1_BITMAP_PROPERTIES bp = D2D1::BitmapProperties(
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+        st.d2d_rt->CreateBitmap(D2D1::SizeU(kAppIconSize, kAppIconSize), bgra.data(), kAppIconSize * 4, bp, &st.icon_bmp);
+    }
+
+    // Radial edge vignette, subtle top ambient light, and refined cool-silver cursor spotlight
+    {
+        D2D1_GRADIENT_STOP vstops[2] = {
+            { 0.0f, D2D1::ColorF(0.024f, 0.027f, 0.039f, 0.0f) },
+            { 1.0f, D2D1::ColorF(0.024f, 0.027f, 0.039f, 0.80f) }
+        };
+        ComPtr<ID2D1GradientStopCollection> vsc;
+        if (SUCCEEDED(st.d2d_rt->CreateGradientStopCollection(vstops, 2, &vsc))) {
+            D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES rgp = D2D1::RadialGradientBrushProperties(
+                D2D1::Point2F(static_cast<float>(kWinW) * 0.5f, static_cast<float>(kWinH) * 0.36f),
+                D2D1::Point2F(0.0f, 0.0f),
+                static_cast<float>(kWinW) * 0.64f,
+                static_cast<float>(kWinH) * 0.70f);
+            st.d2d_rt->CreateRadialGradientBrush(rgp, vsc.Get(), &st.grid_vignette);
+        }
+
+        D2D1_GRADIENT_STOP tstops[2] = {
+            { 0.0f, D2D1::ColorF(0.86f, 0.92f, 1.0f, 0.055f) },
+            { 1.0f, D2D1::ColorF(0.86f, 0.92f, 1.0f, 0.0f) }
+        };
+        ComPtr<ID2D1GradientStopCollection> tsc;
+        if (SUCCEEDED(st.d2d_rt->CreateGradientStopCollection(tstops, 2, &tsc))) {
+            D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES tgp = D2D1::RadialGradientBrushProperties(
+                D2D1::Point2F(static_cast<float>(kWinW) * 0.5f, 0.0f),
+                D2D1::Point2F(0.0f, 0.0f),
+                static_cast<float>(kWinW) * 0.65f,
+                static_cast<float>(kWinH) * 0.45f);
+            st.d2d_rt->CreateRadialGradientBrush(tgp, tsc.Get(), &st.top_sheen_brush);
+        }
+
+        D2D1_GRADIENT_STOP cstops[3] = {
+            { 0.00f, D2D1::ColorF(0.84f, 0.91f, 1.0f, 0.095f) },
+            { 0.48f, D2D1::ColorF(0.80f, 0.88f, 1.0f, 0.030f) },
+            { 1.00f, D2D1::ColorF(0.80f, 0.88f, 1.0f, 0.0f) }
+        };
+        ComPtr<ID2D1GradientStopCollection> csc;
+        if (SUCCEEDED(st.d2d_rt->CreateGradientStopCollection(cstops, 3, &csc))) {
+            D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES cgp = D2D1::RadialGradientBrushProperties(
+                D2D1::Point2F(0.0f, 0.0f),
+                D2D1::Point2F(0.0f, 0.0f),
+                195.0f,
+                195.0f);
+            st.d2d_rt->CreateRadialGradientBrush(cgp, csc.Get(), &st.cursor_glow);
+        }
+    }
+
+    if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+            reinterpret_cast<IUnknown**>(st.dw_factory.GetAddressOf())))) return false;
+
+    auto mk_fmt = [&](const wchar_t* family, float sz, DWRITE_FONT_WEIGHT w, ComPtr<IDWriteTextFormat>& out) {
+        if (FAILED(st.dw_factory->CreateTextFormat(family, nullptr, w, DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL, sz, L"en-us", &out)) || !out) {
+            st.dw_factory->CreateTextFormat(L"Segoe UI", nullptr, w, DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL, sz, L"en-us", &out);
+        }
+        DWRITE_TRIMMING tr{ DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
+        ComPtr<IDWriteInlineObject> ell;
+        st.dw_factory->CreateEllipsisTrimmingSign(out.Get(), &ell);
+        out->SetTrimming(&tr, ell.Get());
+    };
+    mk_fmt(L"Segoe UI Variable Display", 13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, st.fmt_brand);
+    mk_fmt(L"Cascadia Mono", 15.0f, DWRITE_FONT_WEIGHT_BOLD, st.fmt_pct);
+    mk_fmt(L"Segoe UI Variable Display", 13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, st.fmt_h2);
+    mk_fmt(L"Segoe UI Variable Text", 12.0f, DWRITE_FONT_WEIGHT_NORMAL, st.fmt_body);
+    mk_fmt(L"Cascadia Mono", 11.0f, DWRITE_FONT_WEIGHT_NORMAL, st.fmt_mono);
+    return true;
+}
+
+void RefreshInstances(UiState& st) {
+    std::vector<std::string> dummy;
+    st.detected_instances = DiscoverMinecraftInstances(st.ctx, &dummy);
+    if (st.ctx.selected_mc_pid != 0) {
+        for (size_t i = 0; i < st.detected_instances.size(); ++i) {
+            if (st.detected_instances[i].mc_pid == st.ctx.selected_mc_pid) {
+                st.selected_idx = static_cast<int>(i);
+                return;
+            }
+        }
+    }
+    st.selected_idx = 0;
+}
+
+void StartScanThread(UiState* st) {
+    st->screen = UiScreen::Scanning;
+    st->screen_enter_t = 0.0f;
+    st->progress_pct = 1;
+    st->smooth_progress = 0.01f;
+    st->report = ScanReport{};
+    if (!st->detected_instances.empty() && st->selected_idx >= 0 &&
+        st->selected_idx < static_cast<int>(st->detected_instances.size())) {
+        st->ctx.selected_mc_pid = st->detected_instances[st->selected_idx].mc_pid;
+    }
+    {
+        std::lock_guard<std::mutex> lk(st->status_mtx);
+        st->status_text = "Initializing read-only inspection...";
+    }
+
+    st->worker = std::thread([st]() {
+        RunFullScan(st->ctx, st->report, [st](int pct, const std::string& msg) {
+            st->progress_pct = pct;
+            {
+                std::lock_guard<std::mutex> lk(st->status_mtx);
+                st->status_text = msg;
+            }
+            PostMessageW(st->hwnd, WM_SCAN_PROGRESS, 0, 0);
+        });
+        std::string err;
+        st->saved_report_path = SaveHtmlReportToDesktop(st->report, err);
+        if (!err.empty()) st->report.notes.push_back(err);
+        PostMessageW(st->hwnd, WM_SCAN_FINISHED, 0, 0);
+    });
+}
+
+void RenderFrame(UiState& st) {
+    if (!st.d2d_rt) return;
+
+    st.anim_time += 0.016f;
+    st.glow_x += (st.mouse_x - st.glow_x) * 0.20f;
+    st.glow_y += (st.mouse_y - st.glow_y) * 0.20f;
+    st.glow_alpha += ((st.mouse_inside ? 1.0f : 0.0f) - st.glow_alpha) * 0.14f;
+    st.screen_enter_t = (std::min)(1.0f, st.screen_enter_t + 0.08f);
+    st.hover_primary_t += ((st.hover_primary ? 1.0f : 0.0f) - st.hover_primary_t) * 0.22f;
+    st.hover_refresh_t += ((st.hover_refresh ? 1.0f : 0.0f) - st.hover_refresh_t) * 0.22f;
+    st.hover_min_t += ((st.hover_min ? 1.0f : 0.0f) - st.hover_min_t) * 0.25f;
+    st.hover_close_t += ((st.hover_close ? 1.0f : 0.0f) - st.hover_close_t) * 0.25f;
+    for (int ri = 0; ri < 2; ++ri) {
+        float rtgt = (st.hover_instance_idx == ri) ? 1.0f : 0.0f;
+        st.row_hover_t[ri] += (rtgt - st.row_hover_t[ri]) * 0.20f;
+    }
+
+    float target_p = static_cast<float>(st.progress_pct.load()) / 100.0f;
+    if (target_p > st.smooth_progress) {
+        float diff = target_p - st.smooth_progress;
+        float step = (std::max)(0.005f, diff * 0.16f);
+        st.smooth_progress = (std::min)(target_p, st.smooth_progress + step);
+    }
+
+    st.d2d_rt->BeginDraw();
+    st.d2d_rt->Clear(kBgDark);
+    DrawGridBackground(st, static_cast<float>(kWinW), static_cast<float>(kWinH));
+
+    // Frosted header bar & animated chevron star brand icon
+    FillRect(st.d2d_rt.Get(), { 0.0f, 0.0f, static_cast<float>(kWinW), kTitleBarH }, kHeaderBg);
+    DrawAnimatedChevronStar(st, 28.0f, 24.0f, 11.2f, st.anim_time, 1.0f, 1.55f);
+    DrawD2DText(st.d2d_rt.Get(), st.fmt_brand.Get(), "Star Scanner", { 48.0f, 12.0f, 168.0f, 36.0f },
+        kAccent, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    D2D1_RECT_F hdr_badge{ 168.0f, 15.0f, 240.0f, 33.0f };
+    FillRoundedRect(st.d2d_rt.Get(), hdr_badge, 4.0f, kSurface);
+    DrawRoundedRectBorder(st.d2d_rt.Get(), hdr_badge, 4.0f, kBorder, 1.0f);
+    DrawD2DText(st.d2d_rt.Get(), st.fmt_mono.Get(), "INSTANCE", hdr_badge,
+        kTextMuted, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    DrawLine(st.d2d_rt.Get(), 0.0f, kTitleBarH, static_cast<float>(kWinW), kTitleBarH, kBorder, 1.0f);
+
+    DrawButton(st.d2d_rt.Get(), st.fmt_mono.Get(), st.btn_min,
+        D2D1::ColorF(0.082f, 0.098f, 0.145f, 0.92f * st.hover_min_t), D2D1::ColorF(0, 0, 0, 0), "_",
+        st.hover_min_t > 0.5f ? kAccent : kTextMuted, 6.0f);
+    DrawButton(st.d2d_rt.Get(), st.fmt_mono.Get(), st.btn_close,
+        D2D1::ColorF(kRedClose.r, kRedClose.g, kRedClose.b, 0.92f * st.hover_close_t), D2D1::ColorF(0, 0, 0, 0), "x",
+        st.hover_close_t > 0.4f ? kAccent : kTextMuted, 6.0f);
+
+    if (st.screen == UiScreen::Consent) {
+        DrawD2DText(st.d2d_rt.Get(), st.fmt_h2.Get(), "Running Minecraft (" + std::to_string(st.detected_instances.size()) + ")",
+            { 24.0f, 62.0f, 340.0f, 88.0f }, kTextPrimary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        D2D1_COLOR_F ref_fill = D2D1::ColorF(
+            0.051f + 0.031f * st.hover_refresh_t,
+            0.063f + 0.035f * st.hover_refresh_t,
+            0.094f + 0.051f * st.hover_refresh_t, 0.88f);
+        D2D1_COLOR_F ref_brd = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.09f + 0.17f * st.hover_refresh_t);
+        DrawButton(st.d2d_rt.Get(), st.fmt_mono.Get(), st.btn_refresh,
+            ref_fill, ref_brd, "Refresh", st.hover_refresh_t > 0.5f ? kAccent : kTextMuted, 6.0f);
+
+        st.instance_rects.clear();
+        if (st.detected_instances.empty()) {
+            D2D1_RECT_F er{ 24.0f, 102.0f, static_cast<float>(kWinW) - 24.0f, 192.0f };
+            FillRoundedRect(st.d2d_rt.Get(), er, 10.0f, kSurface);
+            DrawRoundedRectBorder(st.d2d_rt.Get(), er, 10.0f, kBorder, 1.0f);
+            DrawLine(st.d2d_rt.Get(), er.left + 10.0f, er.top + 0.75f, er.right - 10.0f, er.top + 0.75f, kTopSheen, 1.0f);
+            DrawD2DText(st.d2d_rt.Get(), st.fmt_body.Get(), "No running Minecraft detected — launch game and click Refresh.",
+                { 40.0f, 120.0f, static_cast<float>(kWinW) - 40.0f, 144.0f }, kAccent);
+            DrawD2DText(st.d2d_rt.Get(), st.fmt_mono.Get(), "Start Minecraft first so instance memory & mods can be scanned.",
+                { 40.0f, 150.0f, static_cast<float>(kWinW) - 40.0f, 174.0f }, kTextMuted);
+        } else {
+            int max_show = (std::min)(static_cast<int>(st.detected_instances.size()), 2);
+            for (int i = 0; i < max_show; ++i) {
+                const auto& inst = st.detected_instances[static_cast<size_t>(i)];
+                float top = 102.0f + static_cast<float>(i) * 70.0f;
+                D2D1_RECT_F row{ 24.0f, top, static_cast<float>(kWinW) - 24.0f, top + 62.0f };
+                st.instance_rects.push_back(row);
+                bool sel = (i == st.selected_idx);
+                float ht = st.row_hover_t[i];
+
+                D2D1_COLOR_F rfill = sel
+                    ? D2D1::ColorF(0.058f + 0.020f * ht, 0.071f + 0.024f * ht, 0.106f + 0.032f * ht, 0.90f)
+                    : D2D1::ColorF(0.039f + 0.039f * ht, 0.047f + 0.047f * ht, 0.071f + 0.068f * ht, 0.76f + 0.14f * ht);
+                D2D1_COLOR_F rbrd = sel ? kBorderHi : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.09f + 0.12f * ht);
+                FillRoundedRect(st.d2d_rt.Get(), row, 10.0f, rfill);
+                DrawRoundedRectBorder(st.d2d_rt.Get(), row, 10.0f, rbrd, sel ? 1.5f : 1.0f);
+                DrawLine(st.d2d_rt.Get(), row.left + 10.0f, row.top + 0.75f, row.right - 10.0f, row.top + 0.75f, sel ? kTopSheen : kBorder, 1.0f);
+                if (sel) {
+                    ComPtr<ID2D1SolidColorBrush> dot_b, aura_b;
+                    st.d2d_rt->CreateSolidColorBrush(kAccentAura, &aura_b);
+                    st.d2d_rt->CreateSolidColorBrush(kAccent, &dot_b);
+                    float dp_r = 5.0f + 1.2f * std::sinf(st.anim_time * 3.0f);
+                    D2D1_POINT_2F dp{ row.left + 16.0f, row.top + 21.0f };
+                    st.d2d_rt->FillEllipse(D2D1::Ellipse(dp, dp_r, dp_r), aura_b.Get());
+                    st.d2d_rt->FillEllipse(D2D1::Ellipse(dp, 2.8f, 2.8f), dot_b.Get());
+                }
+
+                std::string l1 = inst.account_name + "  •  " + inst.launcher + "  •  " +
+                    (inst.mc_version.empty() ? "unknown" : inst.mc_version);
+                std::string l2 = "Started " + inst.start_time_str + "  |  PID " + std::to_string(inst.mc_pid);
+                DrawD2DText(st.d2d_rt.Get(), st.fmt_h2.Get(), l1, { row.left + 28.0f, row.top + 10.0f, row.right - 88.0f, row.top + 31.0f },
+                    sel ? kAccent : kTextMuted);
+                DrawD2DText(st.d2d_rt.Get(), st.fmt_mono.Get(), l2, { row.left + 28.0f, row.top + 34.0f, row.right - 14.0f, row.top + 52.0f }, kTextMuted);
+                if (sel) {
+                    D2D1_RECT_F apill{ row.right - 74.0f, row.top + 11.0f, row.right - 12.0f, row.top + 29.0f };
+                    FillRoundedRect(st.d2d_rt.Get(), apill, 5.0f, kAccent);
+                    DrawD2DText(st.d2d_rt.Get(), st.fmt_mono.Get(), "ACTIVE", apill,
+                        kBgDark, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                }
+            }
+        }
+
+        if (st.hover_primary_t > 0.01f) {
+            D2D1_RECT_F aura_btn{
+                st.btn_consent_start.left - 2.0f, st.btn_consent_start.top - 2.0f,
+                st.btn_consent_start.right + 2.0f, st.btn_consent_start.bottom + 2.0f
+            };
+            FillRoundedRect(st.d2d_rt.Get(), aura_btn, 10.0f,
+                D2D1::ColorF(0.84f, 0.91f, 1.0f, 0.11f * st.hover_primary_t));
+        }
+        D2D1_COLOR_F btn_fill = D2D1::ColorF(
+            1.0f - 0.08f * st.hover_primary_t,
+            1.0f - 0.06f * st.hover_primary_t,
+            1.0f - 0.02f * st.hover_primary_t, 1.0f);
+        DrawButton(st.d2d_rt.Get(), st.fmt_h2.Get(), st.btn_consent_start,
+            btn_fill, btn_fill, "Start Scan", kBgDark, 8.0f);
+
+        DrawButton(st.d2d_rt.Get(), st.fmt_body.Get(), st.btn_consent_cancel,
+            D2D1::ColorF(0, 0, 0, 0), D2D1::ColorF(0, 0, 0, 0), "Cancel",
+            st.hover_secondary ? kAccent : kTextMuted, 6.0f);
+    } else {
+        int disp_pct = (std::max)(1, (std::min)(100, static_cast<int>(std::floor(st.smooth_progress * 100.0f + 0.5f))));
+        float enter_e = CubicEaseInOut(st.screen_enter_t);
+        float y_off = (1.0f - enter_e) * 10.0f;
+
+        std::string cur_status;
+        {
+            std::lock_guard<std::mutex> lk(st.status_mtx);
+            cur_status = st.status_text;
+        }
+
+        // Hero animated 5-chevron star (< > points trading places + smooth rotation)
+        DrawAnimatedChevronStar(st, static_cast<float>(kWinW) * 0.5f, 114.0f + y_off, 28.0f, st.anim_time, enter_e, 2.15f);
+
+        DrawD2DText(st.d2d_rt.Get(), st.fmt_h2.Get(), "Scanning Active Instance & Forensics",
+            { 36.0f, 162.0f + y_off, static_cast<float>(kWinW) - 36.0f, 186.0f + y_off },
+            D2D1::ColorF(1.0f, 1.0f, 1.0f, enter_e), DWRITE_TEXT_ALIGNMENT_CENTER);
+
+        DrawD2DText(st.d2d_rt.Get(), st.fmt_mono.Get(), cur_status,
+            { 36.0f, 190.0f + y_off, static_cast<float>(kWinW) - 36.0f, 214.0f + y_off },
+            D2D1::ColorF(kTextMuted.r, kTextMuted.g, kTextMuted.b, enter_e), DWRITE_TEXT_ALIGNMENT_CENTER);
+
+        D2D1_RECT_F bar_bg{ 36.0f, 248.0f + y_off, static_cast<float>(kWinW) - 88.0f, 256.0f + y_off };
+        FillRoundedRect(st.d2d_rt.Get(), bar_bg, 4.0f, kTrack);
+        float bw = (bar_bg.right - bar_bg.left) * (std::max)(0.02f, st.smooth_progress);
+        FillRoundedRect(st.d2d_rt.Get(),
+            { bar_bg.left, bar_bg.top - 1.5f, bar_bg.left + bw, bar_bg.bottom + 1.5f },
+            5.5f, D2D1::ColorF(0.84f, 0.91f, 1.0f, 0.14f * enter_e));
+        FillRoundedRect(st.d2d_rt.Get(), { bar_bg.left, bar_bg.top, bar_bg.left + bw, bar_bg.bottom }, 4.0f,
+            D2D1::ColorF(1.0f, 1.0f, 1.0f, enter_e));
+        if (bw > 36.0f) {
+            float cyc = std::fmod(st.anim_time * 0.72f, 1.0f);
+            float sx = bar_bg.left + cyc * (bw - 26.0f);
+            ComPtr<ID2D1SolidColorBrush> sb;
+            st.d2d_rt->CreateSolidColorBrush(D2D1::ColorF(0.82f, 0.90f, 1.0f, 0.40f * enter_e), &sb);
+            st.d2d_rt->FillRoundedRectangle(D2D1::RoundedRect({ sx, bar_bg.top, sx + 26.0f, bar_bg.bottom }, 4.0f, 4.0f), sb.Get());
+        }
+
+        DrawD2DText(st.d2d_rt.Get(), st.fmt_pct.Get(), std::to_string(disp_pct) + "%",
+            { static_cast<float>(kWinW) - 82.0f, 240.0f + y_off, static_cast<float>(kWinW) - 36.0f, 264.0f + y_off },
+            D2D1::ColorF(1.0f, 1.0f, 1.0f, enter_e), DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    }
+
+    DrawRoundedRectBorder(st.d2d_rt.Get(),
+        { 0.5f, 0.5f, static_cast<float>(kWinW) - 0.5f, static_cast<float>(kWinH) - 0.5f }, 8.0f, kBorder, 1.0f);
+    st.d2d_rt->EndDraw();
+}
+
+LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* st = reinterpret_cast<UiState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+
+    switch (msg) {
+        case WM_CREATE: {
+            auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+            st = reinterpret_cast<UiState*>(cs->lpCreateParams);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
+            st->hwnd = hwnd;
+
+            DWORD corner_pref = 2; // DWMWCP_ROUND
+            DwmSetWindowAttribute(hwnd, 33, &corner_pref, sizeof(corner_pref));
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+
+            if (!InitGraphics(*st, hwnd)) return -1;
+            RefreshInstances(*st);
+            SetTimer(hwnd, kAnimTimerId, 16, nullptr);
+            if (st->screen == UiScreen::Scanning) {
+                st->screen_enter_t = 0.0f;
+                StartScanThread(st);
+            }
+            return 0;
+        }
+        case WM_NCHITTEST: {
+            if (st) {
+                POINT pt{ static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp)) };
+                ScreenToClient(hwnd, &pt);
+                float fx = static_cast<float>(pt.x);
+                float fy = static_cast<float>(pt.y);
+                if (fy <= kTitleBarH && !HitD2D(st->btn_min, fx, fy) && !HitD2D(st->btn_close, fx, fy)) {
+                    return HTCAPTION;
+                }
+            }
+            return HTCLIENT;
+        }
+        case WM_TIMER:
+            if (st && wp == kAnimTimerId) {
+                RenderFrame(*st);
+            }
+            return 0;
+        case WM_MOUSEMOVE:
+            if (st) {
+                float x = static_cast<float>(static_cast<short>(LOWORD(lp)));
+                float y = static_cast<float>(static_cast<short>(HIWORD(lp)));
+                st->mouse_x = x;
+                st->mouse_y = y;
+                st->mouse_inside = true;
+                if (!st->tracking_mouse) {
+                    TRACKMOUSEEVENT tme{ sizeof(TRACKMOUSEEVENT), TME_LEAVE, hwnd, 0 };
+                    if (TrackMouseEvent(&tme)) st->tracking_mouse = true;
+                }
+
+                st->hover_min = HitD2D(st->btn_min, x, y);
+                st->hover_close = HitD2D(st->btn_close, x, y);
+                st->hover_primary = (st->screen == UiScreen::Consent) && HitD2D(st->btn_consent_start, x, y);
+                st->hover_secondary = (st->screen == UiScreen::Consent) && HitD2D(st->btn_consent_cancel, x, y);
+                st->hover_refresh = (st->screen == UiScreen::Consent) && HitD2D(st->btn_refresh, x, y);
+                st->hover_instance_idx = -1;
+                if (st->screen == UiScreen::Consent) {
+                    for (size_t i = 0; i < st->instance_rects.size(); ++i) {
+                        if (HitD2D(st->instance_rects[i], x, y)) { st->hover_instance_idx = static_cast<int>(i); break; }
+                    }
+                }
+            }
+            return 0;
+        case WM_MOUSELEAVE:
+            if (st) {
+                st->mouse_inside = false;
+                st->tracking_mouse = false;
+                st->hover_min = false;
+                st->hover_close = false;
+                st->hover_primary = false;
+                st->hover_secondary = false;
+                st->hover_refresh = false;
+                st->hover_instance_idx = -1;
+            }
+            return 0;
+        case WM_LBUTTONDOWN:
+            if (st) {
+                float x = static_cast<float>(static_cast<short>(LOWORD(lp)));
+                float y = static_cast<float>(static_cast<short>(HIWORD(lp)));
+                if (HitD2D(st->btn_close, x, y)) {
+                    DestroyWindow(hwnd);
+                    return 0;
+                }
+                if (HitD2D(st->btn_min, x, y)) {
+                    ShowWindow(hwnd, SW_MINIMIZE);
+                    return 0;
+                }
+                if (st->screen == UiScreen::Consent) {
+                    for (size_t i = 0; i < st->instance_rects.size(); ++i) {
+                        if (HitD2D(st->instance_rects[i], x, y)) {
+                            st->selected_idx = static_cast<int>(i);
+                            return 0;
+                        }
+                    }
+                    if (HitD2D(st->btn_refresh, x, y)) {
+                        RefreshInstances(*st);
+                        return 0;
+                    }
+                    if (HitD2D(st->btn_consent_cancel, x, y)) {
+                        DestroyWindow(hwnd);
+                    } else if (HitD2D(st->btn_consent_start, x, y)) {
+                        DWORD chosen_pid = 0;
+                        if (!st->detected_instances.empty() && st->selected_idx >= 0 &&
+                            st->selected_idx < static_cast<int>(st->detected_instances.size())) {
+                            chosen_pid = st->detected_instances[st->selected_idx].mc_pid;
+                            st->ctx.selected_mc_pid = chosen_pid;
+                        }
+                        if (!st->ctx.is_elevated) {
+                            std::wstring exe = GetSelfExePath();
+                            std::wstring params = L"--elevated-consented";
+                            if (chosen_pid != 0) params += L" --pid " + std::to_wstring(chosen_pid);
+                            SHELLEXECUTEINFOW sei{};
+                            sei.cbSize = sizeof(sei);
+                            sei.lpVerb = L"runas";
+                            sei.lpFile = exe.c_str();
+                            sei.lpParameters = params.c_str();
+                            sei.nShow = SW_SHOWNORMAL;
+                            if (ShellExecuteExW(&sei)) {
+                                DestroyWindow(hwnd);
+                                return 0;
+                            }
+                            st->report.notes.push_back("Administrator elevation declined; running in Standard User mode.");
+                        }
+                        StartScanThread(st);
+                    }
+                }
+            }
+            return 0;
+        case WM_SCAN_PROGRESS:
+            return 0;
+        case WM_SCAN_FINISHED:
+            if (st) {
+                st->scan_done = true;
+                if (st->worker.joinable()) st->worker.join();
+                if (!st->saved_report_path.empty()) {
+                    ShellExecuteW(nullptr, L"open", st->saved_report_path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                }
+                DestroyWindow(hwnd);
+            }
+            return 0;
+        case WM_PAINT: {
+            ValidateRect(hwnd, nullptr);
+            if (st) RenderFrame(*st);
+            return 0;
+        }
+        case WM_DESTROY:
+            KillTimer(hwnd, kAnimTimerId);
+            if (st && st->worker.joinable()) {
+                if (st->scan_done) st->worker.join();
+                else ExitProcess(0);
+            }
+            PostQuitMessage(0);
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+} // namespace
+
+int RunWin32Ui(HINSTANCE hInstance, ScanContext& initial_ctx, bool already_elevated_consented) {
+    UiState st;
+    st.hinst = hInstance;
+    st.ctx = initial_ctx;
+    st.screen = already_elevated_consented ? UiScreen::Scanning : UiScreen::Consent;
+
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = hInstance;
+    wc.hIcon = static_cast<HICON>(LoadImageW(hInstance, MAKEINTRESOURCEW(101), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR));
+    wc.hIconSm = static_cast<HICON>(LoadImageW(hInstance, MAKEINTRESOURCEW(101), IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR));
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.lpszClassName = L"StarScannerFlatWindowClass";
+    RegisterClassExW(&wc);
+
+    int sx = (GetSystemMetrics(SM_CXSCREEN) - kWinW) / 2;
+    int sy = (GetSystemMetrics(SM_CYSCREEN) - kWinH) / 2;
+
+    HWND hwnd = CreateWindowExW(
+        WS_EX_TOPMOST, wc.lpszClassName, L"Star Scanner",
+        WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU,
+        sx, sy, kWinW, kWinH,
+        nullptr, nullptr, hInstance, &st);
+
+    if (!hwnd) return 1;
+    ShowWindow(hwnd, SW_SHOW);
+    UpdateWindow(hwnd);
+
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    return 0;
+}
+
+} // namespace star
