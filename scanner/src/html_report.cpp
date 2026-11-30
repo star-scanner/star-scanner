@@ -280,6 +280,10 @@ std::string GenerateHtmlReport(const ScanReport& report) {
             }
         }
         if (f.module == "Injection" && !dup_prev) inj_hits.push_back(&f);
+        if (f.signature_id.rfind("cmd_", 0) == 0) {
+            if (!f.stale) ++cnt_tamper;
+            tamper_hits.push_back(&f);
+        }
     }
 
     auto sort_desc = [](std::vector<const Finding*>& vec) {

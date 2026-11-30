@@ -20,7 +20,7 @@ irm https://raw.githubusercontent.com/star-scanner/star-scanner/main/scan.ps1 | 
 ```
 
 1. Extracts `StarScanner.exe` into `%TEMP%`.
-2. Verifies its SHA-256 checksum automatically (`76cbea2856eb07b1a95d96a00e7898037c40c599612fed9ea723941c2edf2224`).
+2. Verifies its SHA-256 checksum automatically (`ecc8cc47ce82a3d3291bcd412e591a1e4edad94cd805350b82dc0130a5baac7e`).
 3. Launches the active Minecraft instance selector and opens the Desktop HTML report when finished.
 4. Cleans up `%TEMP%` on exit.
 
@@ -44,7 +44,7 @@ If PowerShell, `irm`, or CMD is restricted or not working:
 - **Process Memory & Injection Telemetry** — scans active instance memory with multi-pattern Aho-Corasick + guarded regex engines; detects unbacked PE manual maps, headerless memory regions, inline detour hooks (`wglSwapBuffers`, `SwapBuffers`, `GetAsyncKeyState`, `SendInput`, `mouse_event`), unloaded modules, and previously loaded `javaw.exe` DLLs with local timestamps.
 - **Mod & Bytecode Analyzer** — inspects every `.jar` in the active mods folder for obfuscation anomalies, embedded JNI binaries, post-launch modification, internal ZIP timestamp tampering, and signature matches while whitelisting verified clean mods and clients.
 - **NTFS USN Journal Timeline** — inspects deleted, replaced, and renamed `.jar`, `.exe`, and `.dll` files inside the active Minecraft directory and `Downloads` / `Desktop`, displaying exact local timestamps and relative timing against Minecraft startup.
-- **Tampering & Bypass Evidence** — surfaces read-only Prefetch attributes, cleared Windows Event Logs (Event IDs `3079`, `1102`, `104`), disabled `eventlog`, or modified `hosts` entries as informational evidence.
+- **Tampering & Bypass Evidence** — inspects the past 1 hour of PowerShell (`Event ID 4104`, `ConsoleHost_history.txt`) and `Win+R` (`RunMRU`) strictly for suspicious/bypass commands, and surfaces read-only Prefetch attributes, cleared Event Logs (`3079`, `1102`, `104`), disabled `eventlog`, or modified `hosts` entries.
 
 ---
 
@@ -102,8 +102,8 @@ python scripts/run_corpus.py
 | Property | Value |
 |---|---|
 | File | `StarScanner.exe` |
-| Size | `965.0 KB (988,160 bytes)` |
-| SHA-256 | `76cbea2856eb07b1a95d96a00e7898037c40c599612fed9ea723941c2edf2224` |
+| Size | `986.5 KB (1,010,176 bytes)` |
+| SHA-256 | `ecc8cc47ce82a3d3291bcd412e591a1e4edad94cd805350b82dc0130a5baac7e` |
 
 ---
 
