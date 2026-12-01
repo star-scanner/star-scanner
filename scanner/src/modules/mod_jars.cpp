@@ -1077,7 +1077,13 @@ void RunJarModule(const ScanContext& ctx, ScanReport& report, const ProgressCall
                         queued.push_back({ entry.path(), mc.mc_start_utc_sec, false });
                     }
                 }
+            } else {
+                report.notes.push_back("ModAnalyzer: mods folder listed in the game directory does not exist: " +
+                    RedactPath(mc.mods_dir, ctx.username_lower));
             }
+        } else {
+            report.notes.push_back("ModAnalyzer: no 'mods' folder found for " + mc.account_name +
+                " (gameDir: " + (mc.game_dir.empty() ? std::string("unknown") : RedactPath(mc.game_dir, ctx.username_lower)) + ").");
         }
 
         if (!mc.versions_dir.empty() && !mc.mc_version.empty()) {
@@ -1090,6 +1096,10 @@ void RunJarModule(const ScanContext& ctx, ScanReport& report, const ProgressCall
                 }
             }
         }
+    }
+
+    if (queued.empty()) {
+        report.notes.push_back("ModAnalyzer: 0 .jar files found for the selected instance; mod scanning produced no entries.");
     }
 
     CompiledJarSigs sig_engine = BuildJarSignatureEngine();

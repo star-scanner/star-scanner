@@ -13,7 +13,13 @@ using ProgressCallback = std::function<void(int percent, const std::string& stag
 void RunFullScan(ScanContext& ctx, ScanReport& report, const ProgressCallback& progress = nullptr);
 
 // Discovers running Minecraft Java instances (account, launcher, version, startup time, mods dir).
-std::vector<EnvironmentInfo> DiscoverMinecraftInstances(const ScanContext& ctx, std::vector<std::string>* out_notes = nullptr);
+std::vector<EnvironmentInfo> DiscoverMinecraftInstances(const ScanContext& ctx, std::vector<std::string>* out_notes = nullptr,
+                                                         int* out_ignored_java = nullptr);
+
+// True when a lowercased java command line is a Minecraft *client* launch.
+// Dedicated servers (Paper/Spigot/Vanilla/Forge/Mohist), background tools and
+// JVM daemons that only mention "minecraft" in properties must return false.
+bool IsMinecraftClientCommandLine(const std::string& cmd_lower);
 
 // Module entrypoints (also callable individually for tests / headless runs).
 void RunEnvironmentModule(ScanContext& ctx, ScanReport& report);

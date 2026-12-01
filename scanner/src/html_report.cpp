@@ -563,6 +563,7 @@ tr.mod-drawer.open{display:table-row}
       <button class="nav-btn" data-tab="mods">Mods<span class="cnt )HTML" << (cnt_flagged_mods > 0 ? "amber" : "") << R"HTML(">)HTML" << report.scanned_mods.size() << R"HTML(</span></button>
       <button class="nav-btn" data-tab="journal">Journal<span class="cnt )HTML" << (!report.deleted_renamed.empty() ? "amber" : "") << R"HTML(">)HTML" << report.deleted_renamed.size() << R"HTML(</span></button>
       <button class="nav-btn" data-tab="tamper">Tampering<span class="cnt">)HTML" << cnt_tamper << R"HTML(</span></button>
+      <button class="nav-btn" data-tab="diag">Diagnostics<span class="cnt">)HTML" << report.notes.size() << R"HTML(</span></button>
     </nav>
   </div>
 </header>
@@ -799,6 +800,19 @@ tr.mod-drawer.open{display:table-row}
 
     h << "<section id='tab-tamper' class='panel'><div class='sec-h'><span>Bypass &amp; Tampering Indicators (Evidence Only &mdash; No Auto-Verdict)</span></div>";
     AppendFindingCards(h, tamper_hits, "No Prefetch read-only flags, cleared Event Logs, disabled eventlog, or hosts blockers observed.", mc_start_sec);
+    h << "</section>\n";
+
+    h << "<section id='tab-diag' class='panel'><div class='sec-h'><span>Diagnostics &amp; Scan Notes</span></div>";
+    if (report.notes.empty()) {
+        h << "<div class='empty-ok'>No diagnostics were recorded for this scan.</div>";
+    } else {
+        h << "<div class='card-grid'>";
+        for (const auto& note : report.notes) {
+            h << "<div class='fcard'><div class='fhead'><div class='ftitle'><strong>Note</strong></div></div>"
+              << "<div class='fev open'>" << EscapeHtml(RedactPath(note, report.context.username_lower)) << "</div></div>\n";
+        }
+        h << "</div>\n";
+    }
     h << "</section>\n";
 
     h << R"HTML(

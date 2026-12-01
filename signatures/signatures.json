@@ -1105,7 +1105,11 @@
     "Amazon.com Services LLC",
     "BellSoft",
     "Logitech",
-    "Razer Inc."
+    "Razer Inc.",
+    "Medal B.V.",
+    "Medal.tv",
+    "Micro-Star International",
+    "Epic Games"
   ],
   "allowlist_processes_skip": [
     "starscanner.exe",

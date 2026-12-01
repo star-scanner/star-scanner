@@ -109,7 +109,36 @@ bool HasPackedSectionOnDisk(const std::wstring& path) {
     return false;
 }
 
+std::string FilenameLowerFromPath(const std::string& path_lower) {
+    auto slash = path_lower.find_last_of("\\/");
+    return (slash == std::string::npos) ? path_lower : path_lower.substr(slash + 1);
+}
+
+// JNA extracts its jnidispatch native next to Java code as %TEMP%\jna<digits>.dll or
+// %TEMP%\jna-<random>/jna<digits>.dll. It is unsigned by design and loaded by many
+// mods, launchers and Discord integrations, so it must never be treated as a drop.
+bool IsJnaExtractedNative(const std::string& path_lower) {
+    bool in_temp = path_lower.find("\\temp\\") != std::string::npos ||
+                   path_lower.find("/temp/") != std::string::npos;
+    if (!in_temp) return false;
+    std::string fn = FilenameLowerFromPath(path_lower);
+    if (fn.find("jnidispatch") != std::string::npos) return true;
+    if (fn.rfind("jna", 0) != 0 || fn.size() < 8) return false;
+    if (fn.compare(fn.size() - 4, 4, ".dll") != 0) return false;
+    bool has_digit = false;
+    for (size_t i = 3; i + 4 < fn.size(); ++i) {
+        char c = fn[i];
+        if (c >= '0' && c <= '9') {
+            has_digit = true;
+        } else if (c != '-' && c != '_') {
+            return false;
+        }
+    }
+    return has_digit;
+}
+
 bool IsAllowlistedPathOrLauncher(const std::string& path_lower, const std::string& game_dir_lower, const DecryptedMetadata& meta) {
+    if (IsJnaExtractedNative(path_lower)) return true;
     for (const auto& ap : meta.allowlist_dll_paths) {
         if (path_lower.find(ToLowerAscii(ap)) != std::string::npos) return true;
     }
@@ -118,7 +147,8 @@ bool IsAllowlistedPathOrLauncher(const std::string& path_lower, const std::strin
         "\\.dawn\\", "\\.feather\\", "\\modrinthapp\\", "\\.lunarclient\\", "\\badlion",
         "\\prismlauncher\\", "\\multimc\\", "\\curseforge\\",
         "\\nvidia", "\\amd\\", "\\intel\\", "\\discord\\", "\\steam\\",
-        "\\obs-studio\\", "\\medal\\", "\\overwolf\\", "\\rivatuner", "\\program files\\windowsapps\\",
+        "\\obs-studio\\", "\\medal\\", "\\medal.tv", "\\overwolf\\", "\\rivatuner", "\\rtss",
+        "\\msi afterburner", "\\nvidia share", "\\epic games\\", "\\program files\\windowsapps\\",
         "libopus4j", "librnnoise4j", "libspeex4j", "liblame4j", "c2me-opts-natives",
         "lwjgl", "jnidispatch", "sqlite", "openal", "glfw", "jemalloc",
         "shaderc", "discord_game_sdk", "jansi", "netty_transport", "vulkan",
@@ -629,16 +659,21 @@ InjectedDllInfo InspectRemoteDllImage(
         }
     }
 
-    bool is_manual = (method.find("Manual Map") != std::string::npos) ||
-                     (method.find("Deleted") != std::string::npos) ||
-                     (method.find("Inline Detour") != std::string::npos);
-    if (is_manual || sig_matched || jnic_detected || jnh_detected || drop_loc ||
-        (info.has_imgui && (info.has_hooks || info.has_jni_jvmti))) {
+    // A risky folder alone (Downloads/Temp) must never produce a Detected verdict:
+    // JNA/LWJGL-style native extraction and portable apps routinely live there.
+    bool is_manual = method.find("Manual Map") != std::string::npos ||
+                     method.find("Deleted") != std::string::npos;
+    bool has_cheat_traits = sig_matched || jnic_detected || jnh_detected ||
+        (info.has_imgui && (info.has_hooks || info.has_jni_jvmti)) ||
+        (info.has_jni_jvmti && info.has_hooks);
+    if (is_manual || has_cheat_traits) {
         info.severity = Severity::Detected;
-        info.confidence = sig_matched ? 98 : ((jnic_detected || is_manual) ? 95 : (jnh_detected ? 92 : 88));
+        info.confidence = sig_matched ? 98
+            : (jnic_detected ? 95 : (jnh_detected ? 92 : (is_manual ? 90 : 86)));
     } else {
         info.severity = Severity::Suspicious;
-        info.confidence = (info.has_imgui || info.has_hooks || info.has_jni_jvmti || info.is_packed) ? 78 : 65;
+        info.confidence = (info.has_imgui || info.has_hooks || info.has_jni_jvmti || info.is_packed)
+            ? 72 : (drop_loc ? 62 : 55);
     }
 
     return info;
@@ -680,6 +715,27 @@ bool TryResolveDetourTarget(HANDLE proc, uintptr_t func_addr, uintptr_t& out_tar
     return false;
 }
 
+// Detour targets are frequently tiny trampolines; follow a short jump chain until it
+// lands in a backed image so overlays can be attributed to the DLL that owns them.
+bool FollowDetourToDiskModule(HANDLE proc, uintptr_t start_addr, int max_hops, std::wstring& out_dos_path) {
+    uintptr_t cur = start_addr;
+    for (int hop = 0; hop <= max_hops; ++hop) {
+        wchar_t mapped[MAX_PATH * 2]{};
+        DWORD n = GetMappedFileNameW(proc, reinterpret_cast<LPVOID>(cur), mapped, MAX_PATH * 2);
+        if (n > 4) {
+            std::wstring raw(mapped, n);
+            std::wstring dos = NtDevicePathToDosPath(raw);
+            out_dos_path = dos.empty() ? raw : dos;
+            return true;
+        }
+        if (hop == max_hops) break;
+        uintptr_t next = 0;
+        if (!TryResolveDetourTarget(proc, cur, next) || next == 0 || next == cur) break;
+        cur = next;
+    }
+    return false;
+}
+
 void CheckInlineHooks(
     HANDLE proc,
     const EnvironmentInfo& mc,
@@ -689,6 +745,7 @@ void CheckInlineHooks(
     const std::vector<ThreadTimingSample>& threads,
     const CompiledMemSigs& sig_eng,
     std::set<uintptr_t>& inspected_bases,
+    const std::string& username_lower,
     const std::function<void(const InjectedDllInfo&, const std::string&)>& emit_fn) {
 
     struct HookTargetSpec {
@@ -720,16 +777,23 @@ void CheckInlineHooks(
         uintptr_t target = 0;
         if (!TryResolveDetourTarget(proc, remote_func, target) || target == 0) continue;
 
-        wchar_t target_mod[MAX_PATH * 2]{};
-        DWORD tlen = GetMappedFileNameW(proc, reinterpret_cast<LPVOID>(target), target_mod, MAX_PATH * 2);
-        if (tlen > 0) {
-            std::wstring tw(target_mod, tlen);
-            std::string tl = ToLowerAscii(WideToUtf8(tw));
-            if (tl.find(hk.mod_key) != std::string::npos) continue; // internal jump inside own DLL
-            if (IsAllowlistedPathOrLauncher(tl, game_dir_lower, meta)) continue;
-            // Also check signer of hooked module if DOS path is resolvable
+        // Overlays commonly start with a small trampoline in private memory that bounces
+        // into their real module. Follow it before judging the hook.
+        std::wstring origin_dos;
+        bool origin_on_disk = FollowDetourToDiskModule(proc, target, 4, origin_dos);
+        std::string origin_low = origin_on_disk ? ToLowerAscii(WideToUtf8(origin_dos)) : std::string();
+
+        if (origin_on_disk) {
+            if (origin_low.find(hk.mod_key) != std::string::npos) continue; // internal jump inside own DLL
+            if (IsAllowlistedPathOrLauncher(origin_low, game_dir_lower, meta)) continue;
+            // A normal LoadLibrary'ed module is already vetted by the module sweep above;
+            // reporting the same DLL again as an "injection" is noise (overlays hook render/input).
+            std::string origin_file = ToLowerAscii(WideToUtf8(fs::path(origin_dos).filename().wstring()));
+            if (remote_mods.count(origin_file)) continue;
+            // Discord, Medal, OBS, NVIDIA Share, Steam, RTSS/Afterburner etc. are validly
+            // signed and hook the render/input path by design during normal screen capture.
             std::string signer;
-            if (VerifyAuthenticodeSigner(tw, signer) && IsSignerAllowlisted(signer, meta)) continue;
+            if (VerifyAuthenticodeSigner(origin_dos, signer)) continue;
         }
 
         MEMORY_BASIC_INFORMATION mbi{};
@@ -739,11 +803,29 @@ void CheckInlineHooks(
         inspected_bases.insert(alloc_base);
 
         InjectedDllInfo dll = InspectRemoteDllImage(
-            proc, mc, alloc_base, mbi.RegionSize, L"",
+            proc, mc, alloc_base, mbi.RegionSize,
+            origin_on_disk ? origin_dos : std::wstring(),
             std::string("Inline Detour Hook (") + hk.label + ")",
-            threads, sig_eng, "", mc.mc_start_utc_sec);
-        dll.severity = Severity::Detected;
-        dll.confidence = 95;
+            threads, sig_eng, username_lower, mc.mc_start_utc_sec);
+
+        const bool render_hook = std::string(hk.proc_name) == "wglSwapBuffers" ||
+                                 std::string(hk.proc_name) == "SwapBuffers";
+        const bool named_origin = dll.dll_name.rfind("unbacked_", 0) != 0;
+        if (origin_on_disk) {
+            // Unsigned but backed module hooking the render/input path: noteworthy, not an accusation.
+            dll.severity = Severity::Suspicious;
+            dll.confidence = 62;
+        } else if (dll.has_imgui || dll.has_hooks || dll.has_jni_jvmti || dll.is_packed || named_origin) {
+            dll.severity = Severity::Detected;
+            dll.confidence = 90;
+        } else if (render_hook) {
+            // Trait-less JIT/trampoline code is how many legitimate overlays hook; keep it informational.
+            dll.severity = Severity::Info;
+            dll.confidence = 30;
+        } else {
+            dll.severity = Severity::Suspicious;
+            dll.confidence = 55;
+        }
         emit_fn(dll, "inj_inline_detour");
     }
 }
@@ -800,17 +882,19 @@ void ScanExternalHandlesToMc(
 
     // Resolve the kernel Object pointer for each target Minecraft PID using our own PROCESS_QUERY_LIMITED_INFORMATION handle
     std::unordered_map<PVOID, DWORD> mc_obj_to_pid;
-    std::vector<UniqueHandle> mc_probe_handles;
+    // Keep each probe handle paired with its PID: failed OpenProcess calls must not
+    // shift the index into ctx.mc_instances.
+    std::vector<std::pair<UniqueHandle, DWORD>> mc_probes;
     for (const auto& mc : ctx.mc_instances) {
         UniqueHandle ph(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, mc.mc_pid));
-        if (ph.valid()) mc_probe_handles.push_back(std::move(ph));
+        if (ph.valid()) mc_probes.emplace_back(std::move(ph), mc.mc_pid);
     }
     for (ULONG_PTR i = 0; i < info->NumberOfHandles; ++i) {
         const auto& h = info->Handles[i];
         if (h.UniqueProcessId == ctx.self_pid && h.ObjectTypeIndex == proc_obj_type) {
-            for (size_t m = 0; m < mc_probe_handles.size(); ++m) {
-                if (h.HandleValue == reinterpret_cast<ULONG_PTR>(mc_probe_handles[m].get())) {
-                    mc_obj_to_pid[h.Object] = ctx.mc_instances[m].mc_pid;
+            for (auto& probe : mc_probes) {
+                if (h.HandleValue == reinterpret_cast<ULONG_PTR>(probe.first.get())) {
+                    mc_obj_to_pid[h.Object] = probe.second;
                 }
             }
         }
@@ -1062,10 +1146,16 @@ std::wstring TranslatePrefetchDevicePath(
 bool IsJnaTempDllName(const std::string& fn_low) {
     if (fn_low.rfind("jna", 0) != 0 || fn_low.size() <= 7) return false;
     if (fn_low.compare(fn_low.size() - 4, 4, ".dll") != 0) return false;
+    bool has_digit = false;
     for (size_t i = 3; i + 4 < fn_low.size(); ++i) {
-        if (fn_low[i] < '0' || fn_low[i] > '9') return false;
+        char c = fn_low[i];
+        if (c >= '0' && c <= '9') {
+            has_digit = true;
+        } else if (c != '-' && c != '_') {
+            return false;
+        }
     }
-    return true;
+    return has_digit;
 }
 
 bool IsAllowlistedPrefetchDll(
@@ -1101,7 +1191,7 @@ bool IsAllowlistedPrefetchDll(
         "\\appdata\\roaming\\badlion", "\\appdata\\roaming\\discord\\", "\\appdata\\roaming\\.lunarclient\\",
         "\\.minecraft\\", "\\.lunarclient\\", "\\.feather\\", "\\.dawn\\",
         "\\labymod", "\\multimc", "\\technic", "\\gdlauncher",
-        "\\appdata\\local\\temp\\jna-", "\\appdata\\local\\temp\\lwjgl",
+        "\\appdata\\local\\temp\\jna-", "\\appdata\\local\\temp\\jna", "\\temp\\jna-", "\\temp\\jna", "\\appdata\\local\\temp\\lwjgl",
         "\\.gradle\\", "\\.m2\\", "\\.jdks\\", "\\.sdkman\\", "\\.idea\\",
         "\\jetbrains\\", "\\intellij", "\\android\\", "\\.android\\",
         "\\vscode\\", "\\.vscode\\", "\\eclipse\\", "\\netbeans\\", "\\apache-maven",
@@ -1751,7 +1841,8 @@ void RunInjectionModule(const ScanContext& ctx, ScanReport& report, const Progre
 
             // 5) Inline Detour Hook verification on wglSwapBuffers / SwapBuffers / GetAsyncKeyState / SendInput / mouse_event
             if (progress) progress(86, "3/6: Checking inline detour hooks...");
-            CheckInlineHooks(proc.get(), mc, remote_mod_map, game_dir_lower, meta, threads, sig_eng, inspected_bases, emit_dll_finding);
+            CheckInlineHooks(proc.get(), mc, remote_mod_map, game_dir_lower, meta, threads, sig_eng,
+                inspected_bases, ctx.username_lower, emit_dll_finding);
         }
     }
 

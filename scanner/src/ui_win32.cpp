@@ -23,8 +23,14 @@ namespace {
 using Microsoft::WRL::ComPtr;
 
 constexpr int kWinW = 480;
-constexpr int kWinH = 352;
+constexpr int kWinH = 470;
 constexpr float kTitleBarH = 48.0f;
+
+// Instance list geometry (absolute Y, the consent screen is fixed-size)
+constexpr float kListTop = 100.0f;
+constexpr float kRowH = 62.0f;
+constexpr float kRowPitch = 70.0f;
+constexpr int kMaxVisibleRows = 4;
 
 // Deep obsidian + translucent frosted glass + refined cool-silver glow palette
 const D2D1_COLOR_F kBgDark      = D2D1::ColorF(0.024f, 0.027f, 0.039f, 1.0f); // #06070A
@@ -58,7 +64,10 @@ struct UiState {
     ScanReport report;
     std::wstring saved_report_path;
     std::vector<EnvironmentInfo> detected_instances;
+    int ignored_java = 0;
     int selected_idx = 0;
+    float list_scroll = 0.0f;
+    std::vector<size_t> visible_indices;
 
     ComPtr<ID2D1Factory> d2d_factory;
     ComPtr<ID2D1HwndRenderTarget> d2d_rt;
@@ -87,7 +96,7 @@ struct UiState {
     float hover_refresh_t = 0.0f;
     float hover_min_t = 0.0f;
     float hover_close_t = 0.0f;
-    float row_hover_t[2] = { 0.0f, 0.0f };
+    float row_hover_t[kMaxVisibleRows] = {};
     float smooth_progress = 0.0f;
     std::atomic<int> progress_pct{0};
     std::mutex status_mtx;
@@ -423,18 +432,28 @@ bool InitGraphics(UiState& st, HWND hwnd) {
     return true;
 }
 
+float MaxListScroll(const UiState& st) {
+    int count = static_cast<int>(st.detected_instances.size());
+    if (count <= kMaxVisibleRows) return 0.0f;
+    return static_cast<float>(count - kMaxVisibleRows) * kRowPitch;
+}
+
 void RefreshInstances(UiState& st) {
     std::vector<std::string> dummy;
-    st.detected_instances = DiscoverMinecraftInstances(st.ctx, &dummy);
+    st.detected_instances = DiscoverMinecraftInstances(st.ctx, &dummy, &st.ignored_java);
+    st.selected_idx = 0;
     if (st.ctx.selected_mc_pid != 0) {
         for (size_t i = 0; i < st.detected_instances.size(); ++i) {
             if (st.detected_instances[i].mc_pid == st.ctx.selected_mc_pid) {
                 st.selected_idx = static_cast<int>(i);
-                return;
+                break;
             }
         }
     }
-    st.selected_idx = 0;
+    st.list_scroll = (st.selected_idx >= kMaxVisibleRows)
+        ? static_cast<float>(st.selected_idx - kMaxVisibleRows + 1) * kRowPitch
+        : 0.0f;
+    if (st.list_scroll > MaxListScroll(st)) st.list_scroll = MaxListScroll(st);
 }
 
 void StartScanThread(UiState* st) {
@@ -480,7 +499,7 @@ void RenderFrame(UiState& st) {
     st.hover_refresh_t += ((st.hover_refresh ? 1.0f : 0.0f) - st.hover_refresh_t) * 0.22f;
     st.hover_min_t += ((st.hover_min ? 1.0f : 0.0f) - st.hover_min_t) * 0.25f;
     st.hover_close_t += ((st.hover_close ? 1.0f : 0.0f) - st.hover_close_t) * 0.25f;
-    for (int ri = 0; ri < 2; ++ri) {
+    for (int ri = 0; ri < kMaxVisibleRows; ++ri) {
         float rtgt = (st.hover_instance_idx == ri) ? 1.0f : 0.0f;
         st.row_hover_t[ri] += (rtgt - st.row_hover_t[ri]) * 0.20f;
     }
@@ -516,8 +535,14 @@ void RenderFrame(UiState& st) {
         st.hover_close_t > 0.4f ? kAccent : kTextMuted, 6.0f);
 
     if (st.screen == UiScreen::Consent) {
-        DrawD2DText(st.d2d_rt.Get(), st.fmt_h2.Get(), "Running Minecraft (" + std::to_string(st.detected_instances.size()) + ")",
-            { 24.0f, 62.0f, 340.0f, 88.0f }, kTextPrimary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        DrawD2DText(st.d2d_rt.Get(), st.fmt_h2.Get(), "Minecraft Clients (" + std::to_string(st.detected_instances.size()) + ")",
+            { 24.0f, 54.0f, static_cast<float>(kWinW) - 110.0f, 76.0f }, kTextPrimary,
+            DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        if (st.ignored_java > 0) {
+            DrawD2DText(st.d2d_rt.Get(), st.fmt_mono.Get(),
+                std::to_string(st.ignored_java) + " other Java process(es) ignored (servers/tools)",
+                { 24.0f, 76.0f, static_cast<float>(kWinW) - 110.0f, 94.0f }, kTextMuted);
+        }
         D2D1_COLOR_F ref_fill = D2D1::ColorF(
             0.051f + 0.031f * st.hover_refresh_t,
             0.063f + 0.035f * st.hover_refresh_t,
@@ -527,24 +552,35 @@ void RenderFrame(UiState& st) {
             ref_fill, ref_brd, "Refresh", st.hover_refresh_t > 0.5f ? kAccent : kTextMuted, 6.0f);
 
         st.instance_rects.clear();
+        st.visible_indices.clear();
         if (st.detected_instances.empty()) {
-            D2D1_RECT_F er{ 24.0f, 102.0f, static_cast<float>(kWinW) - 24.0f, 192.0f };
+            D2D1_RECT_F er{ 24.0f, kListTop, static_cast<float>(kWinW) - 24.0f, kListTop + 90.0f };
             FillRoundedRect(st.d2d_rt.Get(), er, 10.0f, kSurface);
             DrawRoundedRectBorder(st.d2d_rt.Get(), er, 10.0f, kBorder, 1.0f);
             DrawLine(st.d2d_rt.Get(), er.left + 10.0f, er.top + 0.75f, er.right - 10.0f, er.top + 0.75f, kTopSheen, 1.0f);
             DrawD2DText(st.d2d_rt.Get(), st.fmt_body.Get(), "No running Minecraft detected — launch game and click Refresh.",
-                { 40.0f, 120.0f, static_cast<float>(kWinW) - 40.0f, 144.0f }, kAccent);
+                { 40.0f, kListTop + 18.0f, static_cast<float>(kWinW) - 40.0f, kListTop + 42.0f }, kAccent);
             DrawD2DText(st.d2d_rt.Get(), st.fmt_mono.Get(), "Start Minecraft first so instance memory & mods can be scanned.",
-                { 40.0f, 150.0f, static_cast<float>(kWinW) - 40.0f, 174.0f }, kTextMuted);
+                { 40.0f, kListTop + 48.0f, static_cast<float>(kWinW) - 40.0f, kListTop + 72.0f }, kTextMuted);
         } else {
-            int max_show = (std::min)(static_cast<int>(st.detected_instances.size()), 2);
-            for (int i = 0; i < max_show; ++i) {
-                const auto& inst = st.detected_instances[static_cast<size_t>(i)];
-                float top = 102.0f + static_cast<float>(i) * 70.0f;
-                D2D1_RECT_F row{ 24.0f, top, static_cast<float>(kWinW) - 24.0f, top + 62.0f };
-                st.instance_rects.push_back(row);
-                bool sel = (i == st.selected_idx);
-                float ht = st.row_hover_t[i];
+            const float list_bottom = st.btn_consent_start.top - 10.0f;
+            const int total = static_cast<int>(st.detected_instances.size());
+            const float max_scroll = MaxListScroll(st);
+            if (st.list_scroll > max_scroll) st.list_scroll = max_scroll;
+            const int first = static_cast<int>(st.list_scroll / kRowPitch + 0.0001f);
+            const int shown = (std::min)(kMaxVisibleRows, total - first);
+
+            D2D1_RECT_F clip{ 24.0f, kListTop, static_cast<float>(kWinW) - 24.0f, list_bottom };
+            st.d2d_rt->PushAxisAlignedClip(clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            for (int k = 0; k < shown; ++k) {
+                const int idx = first + k;
+                const auto& inst = st.detected_instances[static_cast<size_t>(idx)];
+                float top = kListTop + static_cast<float>(k) * kRowPitch;
+                D2D1_RECT_F row{ 24.0f, top, static_cast<float>(kWinW) - 24.0f, top + kRowH };
+                st.instance_rects.push_back({ row.left, (std::max)(row.top, kListTop), row.right, (std::min)(row.bottom, list_bottom) });
+                st.visible_indices.push_back(static_cast<size_t>(idx));
+                bool sel = (idx == st.selected_idx);
+                float ht = st.row_hover_t[k];
 
                 D2D1_COLOR_F rfill = sel
                     ? D2D1::ColorF(0.058f + 0.020f * ht, 0.071f + 0.024f * ht, 0.106f + 0.032f * ht, 0.90f)
@@ -576,6 +612,18 @@ void RenderFrame(UiState& st) {
                         kBgDark, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                 }
             }
+            st.d2d_rt->PopAxisAlignedClip();
+
+            if (max_scroll > 0.0f) {
+                float track_x1 = static_cast<float>(kWinW) - 14.0f;
+                float track_x2 = static_cast<float>(kWinW) - 10.0f;
+                float view_h = list_bottom - kListTop;
+                float thumb_h = (std::max)(28.0f, view_h * (static_cast<float>(kMaxVisibleRows) / static_cast<float>(total)));
+                float thumb_top = kListTop + (st.list_scroll / max_scroll) * (view_h - thumb_h);
+                FillRoundedRect(st.d2d_rt.Get(), { track_x1, kListTop, track_x2, list_bottom }, 2.0f, kTrack);
+                FillRoundedRect(st.d2d_rt.Get(), { track_x1, thumb_top, track_x2, thumb_top + thumb_h }, 2.0f,
+                    D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.42f));
+            }
         }
 
         if (st.hover_primary_t > 0.01f) {
@@ -599,7 +647,8 @@ void RenderFrame(UiState& st) {
     } else {
         int disp_pct = (std::max)(1, (std::min)(100, static_cast<int>(std::floor(st.smooth_progress * 100.0f + 0.5f))));
         float enter_e = CubicEaseInOut(st.screen_enter_t);
-        float y_off = (1.0f - enter_e) * 10.0f;
+        // Scanning layout was designed for a 352px-tall window; keep it vertically centered now that the window is taller.
+        float y_off = (static_cast<float>(kWinH) - 352.0f) * 0.5f + (1.0f - enter_e) * 10.0f;
 
         std::string cur_status;
         {
@@ -709,6 +758,18 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
             }
             return 0;
+        case WM_MOUSEWHEEL:
+            if (st && st->screen == UiScreen::Consent) {
+                int lines = GET_WHEEL_DELTA_WPARAM(wp) / WHEEL_DELTA;
+                if (lines != 0) {
+                    st->list_scroll -= static_cast<float>(lines) * kRowPitch;
+                    float max_scroll = MaxListScroll(*st);
+                    st->list_scroll = (std::max)(0.0f, (std::min)(max_scroll, st->list_scroll));
+                    st->hover_instance_idx = -1;
+                }
+                return 0;
+            }
+            break;
         case WM_MOUSELEAVE:
             if (st) {
                 st->mouse_inside = false;
@@ -736,7 +797,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (st->screen == UiScreen::Consent) {
                     for (size_t i = 0; i < st->instance_rects.size(); ++i) {
                         if (HitD2D(st->instance_rects[i], x, y)) {
-                            st->selected_idx = static_cast<int>(i);
+                            if (i < st->visible_indices.size()) {
+                                st->selected_idx = static_cast<int>(st->visible_indices[i]);
+                                if (st->selected_idx >= 0 &&
+                                    st->selected_idx < static_cast<int>(st->detected_instances.size())) {
+                                    st->ctx.selected_mc_pid = st->detected_instances[static_cast<size_t>(st->selected_idx)].mc_pid;
+                                }
+                            }
                             return 0;
                         }
                     }

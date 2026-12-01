@@ -138,11 +138,21 @@ std::string DetectLauncher(const std::string& cmd_lower, const std::string& game
     if (has_dir("\\curseforge\\") || has_dir("/curseforge/")) return "CurseForge";
     if (has_dir("\\atlauncher\\") || has_dir("/atlauncher/")) return "ATLauncher";
     if (has_dir("\\sklauncher\\") || has_dir("/sklauncher/")) return "SKlauncher";
+    if (has_dir("\\technic\\") || has_dir("/technic/")) return "Technic";
+    if (has_dir("\\gdlauncher\\") || has_dir("/gdlauncher/")) return "GDLauncher";
 
-    // Fallback to command-line tokens
+    // Fallback to command-line tokens (launcher brand properties / paths beat loader names,
+    // otherwise every Prism + Fabric launch would be labelled "Fabric (Vanilla Launcher)").
     if (cmd_lower.find("modrinth") != std::string::npos) return "Modrinth App";
     if (cmd_lower.find("lunar") != std::string::npos) return "Lunar Client";
     if (cmd_lower.find("badlion") != std::string::npos) return "Badlion Client";
+    if (cmd_lower.find("prismlauncher") != std::string::npos) return "Prism Launcher";
+    if (cmd_lower.find("multimc") != std::string::npos) return "MultiMC";
+    if (cmd_lower.find("sklauncher") != std::string::npos) return "SKlauncher";
+    if (cmd_lower.find("curseforge") != std::string::npos) return "CurseForge";
+    if (cmd_lower.find("atlauncher") != std::string::npos) return "ATLauncher";
+    if (cmd_lower.find("gdlauncher") != std::string::npos) return "GDLauncher";
+    if (cmd_lower.find("technic") != std::string::npos) return "Technic";
     if (cmd_lower.find("fabric") != std::string::npos) return "Fabric (Vanilla Launcher)";
     if (cmd_lower.find("neoforge") != std::string::npos) return "NeoForge";
     if (cmd_lower.find("forge") != std::string::npos) return "Forge";
@@ -179,7 +189,33 @@ bool IsAllowlistedAgent(const std::string& agent_arg, const DecryptedMetadata& m
 
 } // namespace
 
-std::vector<EnvironmentInfo> DiscoverMinecraftInstances(const ScanContext& ctx, std::vector<std::string>* out_notes) {
+bool IsMinecraftClientCommandLine(const std::string& cmd_lower) {
+    // Dedicated servers and other JVM processes routinely carry "minecraft" tokens
+    // (e.g. Paper sets -Dminecraft.api.*), so a bare "minecraft" match is not enough.
+    static const char* kServerMarkers[] = {
+        "net.minecraft.server", "org.bukkit", "craftbukkit", "paperclip",
+        " nogui", "--nogui", "forgeserver", "neoforgeserver", "fabricserverlauncher",
+        "net.minecraftforge.server"
+    };
+    for (const char* m : kServerMarkers) {
+        if (cmd_lower.find(m) != std::string::npos) return false;
+    }
+
+    // Genuine client launches: launcher-provided game arguments or a client main class.
+    static const char* kClientMarkers[] = {
+        "--gamedir", "--assetindex", "--username", "--uuid",
+        "net.minecraft.client", "knotclient",
+        "net.minecraft.launchwrapper.launch",
+        "forgeclient", "fabricclient", "neoforgeclient", "quiltclient"
+    };
+    for (const char* m : kClientMarkers) {
+        if (cmd_lower.find(m) != std::string::npos) return true;
+    }
+    return false;
+}
+
+std::vector<EnvironmentInfo> DiscoverMinecraftInstances(const ScanContext& ctx, std::vector<std::string>* out_notes,
+                                                        int* out_ignored_java) {
     std::vector<EnvironmentInfo> found;
     if (ctx.is_elevated) EnableDebugPrivilege();
 
@@ -194,6 +230,7 @@ std::vector<EnvironmentInfo> DiscoverMinecraftInstances(const ScanContext& ctx, 
     if (!Process32FirstW(snap.get(), &pe)) return found;
 
     uint64_t now_sec = GetCurrentUnixSeconds();
+    int ignored_java = 0;
 
     do {
         std::string exe_lower = ToLowerAscii(WideToUtf8(pe.szExeFile));
@@ -209,13 +246,10 @@ std::vector<EnvironmentInfo> DiscoverMinecraftInstances(const ScanContext& ctx, 
         }
 
         std::string cmd_lower = ToLowerAscii(cmd);
-        bool is_mc = (cmd_lower.find("minecraft") != std::string::npos) ||
-                     (cmd_lower.find("net.minecraft") != std::string::npos) ||
-                     (cmd_lower.find("--assetindex") != std::string::npos) ||
-                     (cmd_lower.find("--gamedir") != std::string::npos) ||
-                     (cmd_lower.find("net.fabricmc") != std::string::npos) ||
-                     (cmd_lower.find("cpw.mods.bootstraplauncher") != std::string::npos);
-        if (!is_mc) continue;
+        if (!IsMinecraftClientCommandLine(cmd_lower)) {
+            ++ignored_java;
+            continue;
+        }
 
         EnvironmentInfo env;
         env.mc_pid = pe.th32ProcessID;
@@ -225,14 +259,27 @@ std::vector<EnvironmentInfo> DiscoverMinecraftInstances(const ScanContext& ctx, 
         auto args = SplitArgs(cmd);
         for (size_t i = 0; i < args.size(); ++i) {
             const std::string& a = args[i];
-            if (a == "--username" && i + 1 < args.size()) {
+            std::string a_low = ToLowerAscii(a);
+            auto take_kv = [&](const char* key_lower, std::string& out) -> bool {
+                std::string pref = std::string(key_lower) + "=";
+                if (out.empty() && a_low.rfind(pref, 0) == 0) {
+                    out = a.substr(pref.size());
+                    return true;
+                }
+                return false;
+            };
+            if (a_low == "--username" && i + 1 < args.size()) {
                 env.account_name = args[++i];
-            } else if (a == "--version" && i + 1 < args.size()) {
+            } else if (take_kv("--username", env.account_name)) {
+            } else if (a_low == "--version" && i + 1 < args.size()) {
                 env.mc_version = args[++i];
-            } else if (a == "--assetIndex" && i + 1 < args.size() && env.mc_version.empty()) {
+            } else if (take_kv("--version", env.mc_version)) {
+            } else if (a_low == "--assetindex" && i + 1 < args.size() && env.mc_version.empty()) {
                 env.mc_version = args[++i];
-            } else if (a == "--gameDir" && i + 1 < args.size()) {
+            } else if (take_kv("--assetindex", env.mc_version)) {
+            } else if (a_low == "--gamedir" && i + 1 < args.size()) {
                 env.game_dir = args[++i];
+            } else if (take_kv("--gamedir", env.game_dir)) {
             } else if (!a.empty() && a[0] == '-') {
                 if (env.jvm_args.size() < 48) env.jvm_args.push_back(a);
             }
@@ -257,6 +304,11 @@ std::vector<EnvironmentInfo> DiscoverMinecraftInstances(const ScanContext& ctx, 
         found.push_back(std::move(env));
     } while (Process32NextW(snap.get(), &pe));
 
+    if (out_notes && ignored_java > 0) {
+        out_notes->push_back("Environment: ignored " + std::to_string(ignored_java) +
+            " Java process(es) that are dedicated servers, launchers, or unrelated tools (not Minecraft clients).");
+    }
+    if (out_ignored_java) *out_ignored_java = ignored_java;
     return found;
 }
 
