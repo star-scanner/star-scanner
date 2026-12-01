@@ -143,7 +143,8 @@ try {{
     Write-Host '  [3/3] Launching Star Scanner (Desktop HTML report opens on finish)...' -ForegroundColor White
     $proc = Start-Process -FilePath $RunExe -PassThru -Wait
     Start-Sleep -Milliseconds 800
-    Wait-Process -Name 'StarScanner' -ErrorAction SilentlyContinue
+    $exeBase = [IO.Path]::GetFileNameWithoutExtension($RunExe)
+    Wait-Process -Name $exeBase -ErrorAction SilentlyContinue
     Write-Host "  Done (exit $($proc.ExitCode)). Report saved to Desktop." -ForegroundColor White
 }} catch {{
     Write-Host ''

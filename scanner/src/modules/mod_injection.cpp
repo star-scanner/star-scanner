@@ -679,22 +679,20 @@ InjectedDllInfo InspectRemoteDllImage(
     return info;
 }
 
-bool TryResolveDetourTarget(HANDLE proc, uintptr_t func_addr, uintptr_t& out_target) {
+bool TryResolveDetourAtOffset(HANDLE proc, uintptr_t addr, const uint8_t* op, size_t avail, uintptr_t& out_target) {
     out_target = 0;
-    uint8_t op[16]{};
-    SIZE_T got = 0;
-    if (!ReadProcessMemory(proc, reinterpret_cast<LPCVOID>(func_addr), op, sizeof(op), &got) || got < 12) return false;
+    if (avail < 5) return false;
 
     // 1. E9 rel32 (near JMP)
     if (op[0] == 0xE9) {
         int32_t rel = *reinterpret_cast<const int32_t*>(op + 1);
-        out_target = static_cast<uintptr_t>(static_cast<intptr_t>(func_addr) + 5 + rel);
+        out_target = static_cast<uintptr_t>(static_cast<intptr_t>(addr) + 5 + rel);
         return true;
     }
     // 2. FF 25 disp32 (x64 RIP-relative indirect JMP)
-    if (op[0] == 0xFF && op[1] == 0x25) {
+    if (avail >= 6 && op[0] == 0xFF && op[1] == 0x25) {
         int32_t disp = *reinterpret_cast<const int32_t*>(op + 2);
-        uintptr_t ptr_addr = static_cast<uintptr_t>(static_cast<intptr_t>(func_addr) + 6 + disp);
+        uintptr_t ptr_addr = static_cast<uintptr_t>(static_cast<intptr_t>(addr) + 6 + disp);
         uint64_t val = 0;
         SIZE_T pg = 0;
         if (ReadProcessMemory(proc, reinterpret_cast<LPCVOID>(ptr_addr), &val, sizeof(val), &pg) && pg == sizeof(val)) {
@@ -703,14 +701,35 @@ bool TryResolveDetourTarget(HANDLE proc, uintptr_t func_addr, uintptr_t& out_tar
         }
     }
     // 3. 48 B8 <imm64> FF E0 (mov rax, addr; jmp rax)
-    if (op[0] == 0x48 && op[1] == 0xB8 && op[10] == 0xFF && op[11] == 0xE0) {
+    if (avail >= 12 && op[0] == 0x48 && op[1] == 0xB8 && op[10] == 0xFF && op[11] == 0xE0) {
         out_target = static_cast<uintptr_t>(*reinterpret_cast<const uint64_t*>(op + 2));
         return true;
     }
     // 4. 49 BB <imm64> 41 FF E3 (mov r11, addr; jmp r11)
-    if (op[0] == 0x49 && op[1] == 0xBB && op[10] == 0x41 && op[11] == 0xFF && op[12] == 0xE3) {
+    if (avail >= 13 && op[0] == 0x49 && op[1] == 0xBB && op[10] == 0x41 && op[11] == 0xFF && op[12] == 0xE3) {
         out_target = static_cast<uintptr_t>(*reinterpret_cast<const uint64_t*>(op + 2));
         return true;
+    }
+    return false;
+}
+
+bool TryResolveDetourTarget(HANDLE proc, uintptr_t func_addr, uintptr_t& out_target) {
+    out_target = 0;
+    uint8_t op[16]{};
+    SIZE_T got = 0;
+    if (!ReadProcessMemory(proc, reinterpret_cast<LPCVOID>(func_addr), op, sizeof(op), &got) || got < 12) return false;
+    return TryResolveDetourAtOffset(proc, func_addr, op, got, out_target);
+}
+
+bool TryScanTrampolineForJump(HANDLE proc, uintptr_t tramp_addr, uintptr_t& out_target) {
+    out_target = 0;
+    uint8_t buf[64]{};
+    SIZE_T got = 0;
+    if (!ReadProcessMemory(proc, reinterpret_cast<LPCVOID>(tramp_addr), buf, sizeof(buf), &got) || got < 6) return false;
+    for (size_t off = 0; off + 5 <= got && off <= 48; ++off) {
+        if (TryResolveDetourAtOffset(proc, tramp_addr + off, buf + off, got - off, out_target) && out_target != 0) {
+            return true;
+        }
     }
     return false;
 }
@@ -730,7 +749,9 @@ bool FollowDetourToDiskModule(HANDLE proc, uintptr_t start_addr, int max_hops, s
         }
         if (hop == max_hops) break;
         uintptr_t next = 0;
-        if (!TryResolveDetourTarget(proc, cur, next) || next == 0 || next == cur) break;
+        if (!TryResolveDetourTarget(proc, cur, next) || next == 0 || next == cur) {
+            if (!TryScanTrampolineForJump(proc, cur, next) || next == 0 || next == cur) break;
+        }
         cur = next;
     }
     return false;
@@ -828,6 +849,37 @@ void CheckInlineHooks(
         }
         emit_fn(dll, "inj_inline_detour");
     }
+}
+
+struct OverlayCheckState {
+    DWORD target_pid = 0;
+    bool found = false;
+};
+
+BOOL CALLBACK EnumOverlayWinProc(HWND hwnd, LPARAM lp) {
+    auto* st = reinterpret_cast<OverlayCheckState*>(lp);
+    if (!st || st->found) return FALSE;
+    DWORD wpid = 0;
+    GetWindowThreadProcessId(hwnd, &wpid);
+    if (wpid != st->target_pid) return TRUE;
+    if (!IsWindowVisible(hwnd)) return TRUE;
+
+    LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    constexpr LONG_PTR kOverlayFlags = WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT;
+    if ((ex & kOverlayFlags) != kOverlayFlags) return TRUE;
+
+    RECT rc{};
+    if (GetWindowRect(hwnd, &rc) && (rc.right - rc.left) >= 300 && (rc.bottom - rc.top) >= 200) {
+        st->found = true;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+bool ProcessHasTransparentTopmostOverlay(DWORD pid) {
+    OverlayCheckState st{ pid, false };
+    EnumWindows(EnumOverlayWinProc, reinterpret_cast<LPARAM>(&st));
+    return st.found;
 }
 
 void ScanExternalHandlesToMc(
@@ -950,7 +1002,8 @@ void ScanExternalHandlesToMc(
         bool drop_loc = IsHighRiskDropLocation(pl);
         bool sus_kw = HasSuspiciousExeKeyword(pl);
         bool packed = HasPackedSectionOnDisk(wp);
-        bool is_high_risk = has_write_or_inject || drop_loc || sus_kw || packed;
+        bool has_overlay = ProcessHasTransparentTopmostOverlay(owner_pid);
+        bool is_high_risk = has_write_or_inject || drop_loc || sus_kw || packed || has_overlay;
 
         Finding f;
         f.module = "Injection";
@@ -959,11 +1012,12 @@ void ScanExternalHandlesToMc(
                                       : "External Process Holding Read Handle to Minecraft: ") +
                  WideToUtf8(fs::path(wp).filename().wstring());
         f.severity = is_high_risk ? Severity::Detected : Severity::Suspicious;
-        f.confidence = has_write_or_inject ? 92 : (is_high_risk ? 88 : 72);
+        f.confidence = (has_write_or_inject || has_overlay) ? 92 : (is_high_risk ? 88 : 72);
         f.evidence = "External PID " + std::to_string(owner_pid) + " holds " + acc_hex +
             (has_write_or_inject ? " (VM_WRITE/INJECT)" : " (VM_READ)") +
             " handle to MC PID " + std::to_string(mit->second) +
-            " | Path: " + p8 + (signer.empty() ? " (unsigned)" : (" (signer: " + signer + ")"));
+            " | Path: " + p8 + (signer.empty() ? " (unsigned)" : (" (signer: " + signer + ")")) +
+            (has_overlay ? " | Transparent Topmost Overlay Window" : "");
         f.timestamp = now_str;
         report.findings.push_back(std::move(f));
     }

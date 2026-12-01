@@ -59,6 +59,7 @@ struct UiState {
     HINSTANCE hinst = nullptr;
     HWND hwnd = nullptr;
     UiScreen screen = UiScreen::Consent;
+    float dpi_scale = 1.0f;
 
     ScanContext ctx;
     ScanReport report;
@@ -124,6 +125,75 @@ struct UiState {
 constexpr UINT WM_SCAN_PROGRESS = WM_APP + 1;
 constexpr UINT WM_SCAN_FINISHED = WM_APP + 2;
 constexpr UINT_PTR kAnimTimerId = 1001;
+constexpr UINT kWmDpiChanged = 0x02E0;
+
+void EnableDpiAwareness() {
+    HMODULE u32 = GetModuleHandleW(L"user32.dll");
+    if (u32) {
+        using FnSetDpiCtx = BOOL(WINAPI*)(HANDLE);
+        auto fn_ctx = reinterpret_cast<FnSetDpiCtx>(GetProcAddress(u32, "SetProcessDpiAwarenessContext"));
+        // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (HANDLE)-4
+        if (fn_ctx && fn_ctx(reinterpret_cast<HANDLE>(static_cast<intptr_t>(-4)))) return;
+        using FnSetAware = BOOL(WINAPI*)();
+        auto fn_aware = reinterpret_cast<FnSetAware>(GetProcAddress(u32, "SetProcessDPIAware"));
+        if (fn_aware) fn_aware();
+    }
+}
+
+UINT QueryWindowDpi(HWND hwnd) {
+    HMODULE u32 = GetModuleHandleW(L"user32.dll");
+    if (u32) {
+        if (hwnd) {
+            using FnGetDpiWin = UINT(WINAPI*)(HWND);
+            auto fn_w = reinterpret_cast<FnGetDpiWin>(GetProcAddress(u32, "GetDpiForWindow"));
+            if (fn_w) {
+                UINT d = fn_w(hwnd);
+                if (d >= 72) return d;
+            }
+        }
+        using FnGetDpiSys = UINT(WINAPI*)();
+        auto fn_s = reinterpret_cast<FnGetDpiSys>(GetProcAddress(u32, "GetDpiForSystem"));
+        if (fn_s) {
+            UINT d = fn_s();
+            if (d >= 72) return d;
+        }
+    }
+    return 96;
+}
+
+float ComputeFittedScale(UINT dpi, const RECT& work_rc) {
+    float scale = static_cast<float>(dpi) / 96.0f;
+    float work_w = static_cast<float>((std::max)(1L, work_rc.right - work_rc.left));
+    float work_h = static_cast<float>((std::max)(1L, work_rc.bottom - work_rc.top));
+    float max_w_scale = (work_w * 0.94f) / static_cast<float>(kWinW);
+    float max_h_scale = (work_h * 0.92f) / static_cast<float>(kWinH);
+    scale = (std::min)(scale, (std::min)(max_w_scale, max_h_scale));
+    return (std::max)(0.75f, scale);
+}
+
+void SyncD2DTargetToClient(UiState& st, HWND hwnd) {
+    if (!st.d2d_rt) return;
+    RECT rc{};
+    if (!GetClientRect(hwnd, &rc)) return;
+    UINT32 cw = static_cast<UINT32>((std::max)(1L, rc.right - rc.left));
+    UINT32 ch = static_cast<UINT32>((std::max)(1L, rc.bottom - rc.top));
+    st.d2d_rt->Resize(D2D1::SizeU(cw, ch));
+    float sx = static_cast<float>(cw) / static_cast<float>(kWinW);
+    float sy = static_cast<float>(ch) / static_cast<float>(kWinH);
+    st.dpi_scale = sx;
+    st.d2d_rt->SetDpi(96.0f * sx, 96.0f * sy);
+}
+
+void ClientPxToDip(HWND hwnd, float px, float py, float& out_x, float& out_y) {
+    RECT rc{};
+    if (GetClientRect(hwnd, &rc) && rc.right > rc.left && rc.bottom > rc.top) {
+        out_x = px * (static_cast<float>(kWinW) / static_cast<float>(rc.right - rc.left));
+        out_y = py * (static_cast<float>(kWinH) / static_cast<float>(rc.bottom - rc.top));
+    } else {
+        out_x = px;
+        out_y = py;
+    }
+}
 
 bool HitD2D(const D2D1_RECT_F& r, float x, float y) {
     return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
@@ -338,12 +408,22 @@ void DrawGridBackground(UiState& st, float w, float h) {
 }
 
 bool InitGraphics(UiState& st, HWND hwnd) {
-    if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, st.d2d_factory.GetAddressOf()))) return false;
+    if (!st.d2d_factory) {
+        if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, st.d2d_factory.GetAddressOf()))) return false;
+    }
+    RECT rc{};
+    UINT32 cw = static_cast<UINT32>(kWinW);
+    UINT32 ch = static_cast<UINT32>(kWinH);
+    if (GetClientRect(hwnd, &rc) && rc.right > rc.left && rc.bottom > rc.top) {
+        cw = static_cast<UINT32>(rc.right - rc.left);
+        ch = static_cast<UINT32>(rc.bottom - rc.top);
+    }
     D2D1_RENDER_TARGET_PROPERTIES rtp = D2D1::RenderTargetProperties();
     D2D1_HWND_RENDER_TARGET_PROPERTIES hrtp = D2D1::HwndRenderTargetProperties(
-        hwnd, D2D1::SizeU(static_cast<UINT32>(kWinW), static_cast<UINT32>(kWinH)));
+        hwnd, D2D1::SizeU(cw, ch));
     if (FAILED(st.d2d_factory->CreateHwndRenderTarget(rtp, hrtp, &st.d2d_rt))) return false;
     st.d2d_rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+    SyncD2DTargetToClient(st, hwnd);
 
     D2D1_STROKE_STYLE_PROPERTIES ssp = D2D1::StrokeStyleProperties(
         D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND);
@@ -410,25 +490,27 @@ bool InitGraphics(UiState& st, HWND hwnd) {
         }
     }
 
-    if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
-            reinterpret_cast<IUnknown**>(st.dw_factory.GetAddressOf())))) return false;
+    if (!st.dw_factory) {
+        if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                reinterpret_cast<IUnknown**>(st.dw_factory.GetAddressOf())))) return false;
 
-    auto mk_fmt = [&](const wchar_t* family, float sz, DWRITE_FONT_WEIGHT w, ComPtr<IDWriteTextFormat>& out) {
-        if (FAILED(st.dw_factory->CreateTextFormat(family, nullptr, w, DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL, sz, L"en-us", &out)) || !out) {
-            st.dw_factory->CreateTextFormat(L"Segoe UI", nullptr, w, DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL, sz, L"en-us", &out);
-        }
-        DWRITE_TRIMMING tr{ DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
-        ComPtr<IDWriteInlineObject> ell;
-        st.dw_factory->CreateEllipsisTrimmingSign(out.Get(), &ell);
-        out->SetTrimming(&tr, ell.Get());
-    };
-    mk_fmt(L"Segoe UI Variable Display", 13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, st.fmt_brand);
-    mk_fmt(L"Cascadia Mono", 15.0f, DWRITE_FONT_WEIGHT_BOLD, st.fmt_pct);
-    mk_fmt(L"Segoe UI Variable Display", 13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, st.fmt_h2);
-    mk_fmt(L"Segoe UI Variable Text", 12.0f, DWRITE_FONT_WEIGHT_NORMAL, st.fmt_body);
-    mk_fmt(L"Cascadia Mono", 11.0f, DWRITE_FONT_WEIGHT_NORMAL, st.fmt_mono);
+        auto mk_fmt = [&](const wchar_t* family, float sz, DWRITE_FONT_WEIGHT w, ComPtr<IDWriteTextFormat>& out) {
+            if (FAILED(st.dw_factory->CreateTextFormat(family, nullptr, w, DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL, sz, L"en-us", &out)) || !out) {
+                st.dw_factory->CreateTextFormat(L"Segoe UI", nullptr, w, DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL, sz, L"en-us", &out);
+            }
+            DWRITE_TRIMMING tr{ DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
+            ComPtr<IDWriteInlineObject> ell;
+            st.dw_factory->CreateEllipsisTrimmingSign(out.Get(), &ell);
+            out->SetTrimming(&tr, ell.Get());
+        };
+        mk_fmt(L"Segoe UI Variable Display", 13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, st.fmt_brand);
+        mk_fmt(L"Cascadia Mono", 15.0f, DWRITE_FONT_WEIGHT_BOLD, st.fmt_pct);
+        mk_fmt(L"Segoe UI Variable Display", 13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, st.fmt_h2);
+        mk_fmt(L"Segoe UI Variable Text", 12.0f, DWRITE_FONT_WEIGHT_NORMAL, st.fmt_body);
+        mk_fmt(L"Cascadia Mono", 11.0f, DWRITE_FONT_WEIGHT_NORMAL, st.fmt_mono);
+    }
     return true;
 }
 
@@ -690,7 +772,16 @@ void RenderFrame(UiState& st) {
 
     DrawRoundedRectBorder(st.d2d_rt.Get(),
         { 0.5f, 0.5f, static_cast<float>(kWinW) - 0.5f, static_cast<float>(kWinH) - 0.5f }, 8.0f, kBorder, 1.0f);
-    st.d2d_rt->EndDraw();
+    HRESULT hr = st.d2d_rt->EndDraw();
+    if (hr == D2DERR_RECREATE_TARGET) {
+        st.icon_bmp.Reset();
+        st.grid_vignette.Reset();
+        st.top_sheen_brush.Reset();
+        st.cursor_glow.Reset();
+        st.round_stroke.Reset();
+        st.d2d_rt.Reset();
+        InitGraphics(st, st.hwnd);
+    }
 }
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -720,14 +811,37 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (st) {
                 POINT pt{ static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp)) };
                 ScreenToClient(hwnd, &pt);
-                float fx = static_cast<float>(pt.x);
-                float fy = static_cast<float>(pt.y);
+                float fx = 0.0f, fy = 0.0f;
+                ClientPxToDip(hwnd, static_cast<float>(pt.x), static_cast<float>(pt.y), fx, fy);
                 if (fy <= kTitleBarH && !HitD2D(st->btn_min, fx, fy) && !HitD2D(st->btn_close, fx, fy)) {
                     return HTCAPTION;
                 }
             }
             return HTCLIENT;
         }
+        case WM_SIZE:
+            if (st && st->d2d_rt && wp != SIZE_MINIMIZED) {
+                SyncD2DTargetToClient(*st, hwnd);
+            }
+            return 0;
+        case kWmDpiChanged:
+            if (st) {
+                UINT new_dpi = HIWORD(wp);
+                if (new_dpi < 72) new_dpi = QueryWindowDpi(hwnd);
+                HMONITOR hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                MONITORINFO mi{ sizeof(mi) };
+                RECT work_rc{ 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
+                if (GetMonitorInfoW(hmon, &mi)) work_rc = mi.rcWork;
+                float scale = ComputeFittedScale(new_dpi, work_rc);
+                int phys_w = static_cast<int>(std::lround(static_cast<float>(kWinW) * scale));
+                int phys_h = static_cast<int>(std::lround(static_cast<float>(kWinH) * scale));
+                const RECT* suggested = reinterpret_cast<const RECT*>(lp);
+                int x = suggested ? suggested->left : static_cast<int>(work_rc.left);
+                int y = suggested ? suggested->top : static_cast<int>(work_rc.top);
+                SetWindowPos(hwnd, nullptr, x, y, phys_w, phys_h, SWP_NOZORDER | SWP_NOACTIVATE);
+                SyncD2DTargetToClient(*st, hwnd);
+            }
+            return 0;
         case WM_TIMER:
             if (st && wp == kAnimTimerId) {
                 RenderFrame(*st);
@@ -735,8 +849,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_MOUSEMOVE:
             if (st) {
-                float x = static_cast<float>(static_cast<short>(LOWORD(lp)));
-                float y = static_cast<float>(static_cast<short>(HIWORD(lp)));
+                float x = 0.0f, y = 0.0f;
+                ClientPxToDip(hwnd, static_cast<float>(static_cast<short>(LOWORD(lp))),
+                              static_cast<float>(static_cast<short>(HIWORD(lp))), x, y);
                 st->mouse_x = x;
                 st->mouse_y = y;
                 st->mouse_inside = true;
@@ -784,8 +899,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_LBUTTONDOWN:
             if (st) {
-                float x = static_cast<float>(static_cast<short>(LOWORD(lp)));
-                float y = static_cast<float>(static_cast<short>(HIWORD(lp)));
+                float x = 0.0f, y = 0.0f;
+                ClientPxToDip(hwnd, static_cast<float>(static_cast<short>(LOWORD(lp))),
+                              static_cast<float>(static_cast<short>(HIWORD(lp))), x, y);
                 if (HitD2D(st->btn_close, x, y)) {
                     DestroyWindow(hwnd);
                     return 0;
@@ -873,6 +989,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 } // namespace
 
 int RunWin32Ui(HINSTANCE hInstance, ScanContext& initial_ctx, bool already_elevated_consented) {
+    EnableDpiAwareness();
+
     UiState st;
     st.hinst = hInstance;
     st.ctx = initial_ctx;
@@ -888,13 +1006,24 @@ int RunWin32Ui(HINSTANCE hInstance, ScanContext& initial_ctx, bool already_eleva
     wc.lpszClassName = L"StarScannerFlatWindowClass";
     RegisterClassExW(&wc);
 
-    int sx = (GetSystemMetrics(SM_CXSCREEN) - kWinW) / 2;
-    int sy = (GetSystemMetrics(SM_CYSCREEN) - kWinH) / 2;
+    RECT work_rc{ 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
+    HMONITOR hmon = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi{ sizeof(mi) };
+    if (hmon && GetMonitorInfoW(hmon, &mi)) {
+        work_rc = mi.rcWork;
+    }
+    float scale = ComputeFittedScale(QueryWindowDpi(nullptr), work_rc);
+    int phys_w = static_cast<int>(std::lround(static_cast<float>(kWinW) * scale));
+    int phys_h = static_cast<int>(std::lround(static_cast<float>(kWinH) * scale));
+    int work_w = static_cast<int>((std::max)(1L, work_rc.right - work_rc.left));
+    int work_h = static_cast<int>((std::max)(1L, work_rc.bottom - work_rc.top));
+    int sx = static_cast<int>(work_rc.left) + (work_w - phys_w) / 2;
+    int sy = static_cast<int>(work_rc.top) + (work_h - phys_h) / 2;
 
     HWND hwnd = CreateWindowExW(
         WS_EX_TOPMOST, wc.lpszClassName, L"Star Scanner",
         WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU,
-        sx, sy, kWinW, kWinH,
+        sx, sy, phys_w, phys_h,
         nullptr, nullptr, hInstance, &st);
 
     if (!hwnd) return 1;

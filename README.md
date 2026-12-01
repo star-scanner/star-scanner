@@ -19,8 +19,13 @@ Open **Windows PowerShell** and run:
 irm https://raw.githubusercontent.com/star-scanner/star-scanner/main/scan.ps1 | iex
 ```
 
+> Make sure you run this in **Windows PowerShell** (not CMD). If older Windows PowerShell 5.1 fails with a TLS/SSL error, run:
+> ```powershell
+> [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; irm https://raw.githubusercontent.com/star-scanner/star-scanner/main/scan.ps1 | iex
+> ```
+
 1. Extracts `StarScanner.exe` into `%TEMP%`.
-2. Verifies its SHA-256 checksum automatically (`8efc1d27681afc80e1e2ac8a277b2189b469944a6126d5971a01df4500996f0d`).
+2. Verifies its SHA-256 checksum automatically (`9ec4e9538bda629a9b1a2c9215a52e6c4c8419715366e5b7571bbca65c00c3c4`).
 3. Launches the active Minecraft instance selector and opens the Desktop HTML report when finished.
 4. Cleans up `%TEMP%` on exit.
 
@@ -29,6 +34,7 @@ irm https://raw.githubusercontent.com/star-scanner/star-scanner/main/scan.ps1 | 
 If PowerShell, `irm`, or CMD is restricted or not working:
 
 - **Direct download:** [Download StarScanner.exe](https://github.com/star-scanner/star-scanner/raw/main/StarScanner.exe) *(or grab it from [Releases](https://github.com/star-scanner/star-scanner/releases/latest))*
+- **Zero dependencies:** Standalone statically-linked Windows x64 binary — no VC++ Redistributable, .NET runtime, or extra DLLs needed.
 - **How to run:** Double-click `StarScanner.exe`, accept the UAC elevation prompt (needed for `javaw.exe` memory inspection, Prefetch, and NTFS USN Journal access), select the running Minecraft instance, and click **Start Scan**.
 
 > Optional manual integrity check:
@@ -102,8 +108,8 @@ python scripts/run_corpus.py
 | Property | Value |
 |---|---|
 | File | `StarScanner.exe` |
-| Size | `998.5 KB (1,022,464 bytes)` |
-| SHA-256 | `8efc1d27681afc80e1e2ac8a277b2189b469944a6126d5971a01df4500996f0d` |
+| Size | `1.01 MB (1,055,744 bytes)` |
+| SHA-256 | `9ec4e9538bda629a9b1a2c9215a52e6c4c8419715366e5b7571bbca65c00c3c4` |
 
 ---
 

@@ -32,6 +32,16 @@ int RunEnvironmentTests() {
         "Prism + Fabric client must be detected");
 
     fails += Check(IsMinecraftClientCommandLine(
+        "javaw.exe -Djava.library.path=C:\\Users\\x\\AppData\\Roaming\\PrismLauncher\\instances\\1.21.1\\natives "
+        "-cp C:\\Program Files\\PrismLauncher\\jars\\NewLaunch.jar;... org.prismlauncher.EntryPoint"),
+        "Prism Launcher stdin EntryPoint without --gameDir must be detected");
+
+    fails += Check(IsMinecraftClientCommandLine(
+        "javaw.exe -Djava.library.path=C:\\MultiMC\\instances\\1.20.4\\natives "
+        "-cp C:\\MultiMC\\jars\\NewLaunch.jar org.multimc.EntryPoint"),
+        "MultiMC stdin EntryPoint without --gameDir must be detected");
+
+    fails += Check(IsMinecraftClientCommandLine(
         "javaw.exe -cp ... cpw.mods.bootstraplauncher.BootstrapLauncher --launchTarget forgeclient "
         "--username Steve --gameDir C:\\mc --assetIndex legacy"),
         "Forge client bootstrap must be detected");

@@ -244,15 +244,15 @@
       "id": "prestige_client",
       "name": "Prestige Client",
       "module": "memory",
-      "patterns": ["dev/zprestige/prestige", "dev/zprestige/"],
+      "patterns": ["dev/zprestige/prestige", "dev/zprestige/", "prestigeclient.vip"],
       "and_patterns": [],
       "regex_patterns": [],
       "weak": false,
       "min_mc": "",
       "max_mc": "",
       "confidence": 95,
-      "last_verified": "2026-11-30",
-      "fp_notes": "Direct Prestige package path."
+      "last_verified": "2026-12-01",
+      "fp_notes": "Direct Prestige package path and auth/website domain."
     },
     {
       "id": "prestige_mixin_weak",
@@ -368,7 +368,7 @@
     },
     {
       "id": "cracked_grim",
-      "name": "Grim Client (Cracked Grim)",
+      "name": "Grim Client (Legacy / Cracked)",
       "module": "memory",
       "patterns": ["ops/ec/kekma", "abc/def/event/impl"],
       "and_patterns": [],
@@ -377,12 +377,12 @@
       "min_mc": "",
       "max_mc": "",
       "confidence": 95,
-      "last_verified": "2026-11-29",
-      "fp_notes": "Distinctive Cracked Grim namespaces."
+      "last_verified": "2026-12-01",
+      "fp_notes": "Distinctive legacy/cracked Grim namespaces."
     },
     {
-      "id": "grim_5_0_client",
-      "name": "Grim Client 5.0",
+      "id": "grim_legacy_obf",
+      "name": "Grim Client (Legacy/Cracked Build)",
       "module": "memory",
       "patterns": ["ops/ec/base/aopthngt/", "abc/def/qIHISX", "PPPPQPTPUUUUUUUUUUUUUUUU"],
       "and_patterns": [],
@@ -391,12 +391,50 @@
       "min_mc": "",
       "max_mc": "",
       "confidence": 95,
-      "last_verified": "2026-11-30",
-      "fp_notes": "Distinctive Grim 5.0 obfuscated package paths and constant marker."
+      "last_verified": "2026-12-01",
+      "fp_notes": "Distinctive obfuscated package paths from legacy/cracked Grim builds."
+    },
+    {
+      "id": "grim_client_all_versions",
+      "name": "Grim Client (Domain / Asset Disguise)",
+      "module": "memory",
+      "patterns": [
+        "grimclient.pl",
+        "grimclient.eu",
+        "fabric-rendering-indigo-v2",
+        "assets/core/textures/draggables/watermark.png"
+      ],
+      "and_patterns": [],
+      "regex_patterns": [],
+      "weak": false,
+      "min_mc": "",
+      "max_mc": "",
+      "confidence": 95,
+      "last_verified": "2026-12-01",
+      "fp_notes": "Grim Client online loader/auth domains and spoofed Fabric renderer ID across 3.x-5.0 and 26.2."
+    },
+    {
+      "id": "grim_client_mod_disguise",
+      "name": "Grim Client (Disguised Mod / Asset)",
+      "module": "mod",
+      "patterns": [
+        "fabric-rendering-indigo-v2",
+        "assets/core/textures/draggables/watermark.png",
+        "grimclient.pl",
+        "grimclient.eu"
+      ],
+      "and_patterns": [],
+      "regex_patterns": [],
+      "weak": false,
+      "min_mc": "",
+      "max_mc": "",
+      "confidence": 94,
+      "last_verified": "2026-12-01",
+      "fp_notes": "Real Fabric API uses fabric-renderer-indigo, never fabric-rendering-indigo-v2."
     },
     {
       "id": "grim_5_0_unique_tokens",
-      "name": "Grim 5.0 / Cheat Unique Tokens",
+      "name": "Grim / Cheat Unique Obfuscation Tokens",
       "module": "memory",
       "patterns": ["QZNMxL9dJW", "lCZ2W6z0oW", "ezlghnaonumeylah"],
       "and_patterns": [],
@@ -405,22 +443,22 @@
       "min_mc": "",
       "max_mc": "",
       "confidence": 88,
-      "last_verified": "2026-11-30",
-      "fp_notes": "Distinctive long high-entropy identifiers observed in Grim 5.0 and obfuscated clients."
+      "last_verified": "2026-12-01",
+      "fp_notes": "Distinctive long high-entropy identifiers observed in Grim builds and obfuscated clients."
     },
     {
       "id": "grim_5_0_short_tokens",
-      "name": "Grim 5.0 / Short Obfuscated Token (McLPXEl / F5h0HM3)",
+      "name": "Grim Legacy Short Obfuscated Token (Weak)",
       "module": "memory",
       "patterns": ["McLPXEl", "F5h0HM3"],
       "and_patterns": [],
       "regex_patterns": [],
-      "weak": false,
+      "weak": true,
       "min_mc": "",
       "max_mc": "",
-      "confidence": 72,
-      "last_verified": "2026-11-30",
-      "fp_notes": "7-char obfuscation tokens kept at Suspicious unless paired with another Grim signal."
+      "confidence": 30,
+      "last_verified": "2026-12-01",
+      "fp_notes": "Short 7-char tokens kept weak-only so random memory strings never solo-flag."
     },
     {
       "id": "weak_hit_cooldown",
@@ -1025,15 +1063,70 @@
       "id": "uc_jni_ghost_clients",
       "name": "Breeze / Slinky / Phantom / Drip Lite Ghost Client",
       "module": "memory",
-      "patterns": ["dev/breeze/client/", "com/breezeclient/", "slinky_library.dll", "slinkyhook.dll", "phantom/cheats/", "driplite"],
+      "patterns": [
+        "dev/breeze/client/",
+        "com/breezeclient/",
+        "slinky_library.dll",
+        "slinkyhook.dll",
+        "slinky.gg",
+        "phantom/cheats/",
+        "driplite",
+        "drip.gg",
+        "neverlack.in"
+      ],
+      "and_patterns": [],
+      "regex_patterns": [],
+      "weak": false,
+      "min_mc": "",
+      "max_mc": "",
+      "confidence": 94,
+      "last_verified": "2026-12-01",
+      "fp_notes": "Distinctive commercial ghost client DLL, domain, and package markers."
+    },
+    {
+      "id": "ghost_client_loaders",
+      "name": "Ghost / Anarchy Client Loaders & Domains",
+      "module": "memory",
+      "patterns": [
+        "entropy.club",
+        "dreamclient.xyz",
+        "whiteout.lol",
+        "karma.rip",
+        "karmaclient",
+        "boze.dev",
+        "dev/boze/",
+        "net/futureclient/",
+        "futureclient.net",
+        "rusherhack.org"
+      ],
+      "and_patterns": [],
+      "regex_patterns": [],
+      "weak": false,
+      "min_mc": "",
+      "max_mc": "",
+      "confidence": 93,
+      "last_verified": "2026-12-01",
+      "fp_notes": "Commercial ghost and anarchy client package roots and loader domains."
+    },
+    {
+      "id": "uc_opensource_ghost_clients",
+      "name": "UnknownCheats / Open-Source Ghost Client (Hydrogen / Koid / Xenon / SilentCat)",
+      "module": "memory",
+      "patterns": [
+        "me/zpeanut/hydrogen/",
+        "com/krisp/koid/",
+        "dev/xenon/client/",
+        "me/xenon/client/",
+        "silentcat.exe"
+      ],
       "and_patterns": [],
       "regex_patterns": [],
       "weak": false,
       "min_mc": "",
       "max_mc": "",
       "confidence": 92,
-      "last_verified": "2026-11-30",
-      "fp_notes": "Distinctive commercial ghost client DLL and package markers."
+      "last_verified": "2026-12-01",
+      "fp_notes": "Strictly namespaced client packages and loader names (excludes CaffeineMC Hydrogen)."
     }
   ],
   "known_clean_mods": [

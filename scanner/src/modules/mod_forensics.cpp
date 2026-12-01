@@ -43,28 +43,52 @@ bool IsBenignJavaInstallerToken(const std::string& lower_name) {
     return false;
 }
 
+std::string DecodeXor5A(const uint8_t* row, size_t max_len) {
+    std::string k;
+    for (size_t i = 0; i < max_len && row[i] != 0; ++i) {
+        k.push_back(static_cast<char>(row[i] ^ 0x5Au));
+    }
+    return k;
+}
+
 bool LooksLikeKnownSuspiciousName(const std::string& name_lower) {
-    static const uint8_t kSusXor[][12] = {
-        {0x2D,0x2F,0x28,0x29,0x2E,0x00,0,0,0,0,0,0},             // wurst
-        {0x37,0x3F,0x2E,0x3F,0x35,0x28,0x00,0,0,0,0,0},           // meteor
-        {0x38,0x36,0x3F,0x3B,0x39,0x32,0x32,0x3B,0x39,0x31,0x00,0}, // bleachhack
-        {0x3E,0x35,0x35,0x37,0x29,0x3E,0x3B,0x23,0x00,0,0,0},     // doomsday
-        {0x2E,0x32,0x2F,0x34,0x3E,0x3F,0x28,0x32,0x3B,0x39,0x31,0x00}, // thunderhack
-        {0x3B,0x28,0x3D,0x35,0x34,0x00,0,0,0,0,0,0},             // argon
-        {0x29,0x31,0x36,0x33,0x3D,0x3D,0x3B,0x00,0,0,0,0},       // skligga
-        {0x36,0x3B,0x2E,0x2E,0x33,0x3B,0x00,0,0,0,0,0},           // lattia
-        {0x2A,0x28,0x3F,0x29,0x2E,0x33,0x3D,0x3F,0x00,0,0,0},     // prestige
-        {0x2C,0x3B,0x2A,0x3F,0x00,0,0,0,0,0,0,0},                 // vape
-        {0x33,0x34,0x30,0x3F,0x39,0x2E,0x35,0x28,0x00,0,0,0},     // injector
-        {0x3B,0x2F,0x2E,0x35,0x39,0x36,0x33,0x39,0x31,0x3F,0x28,0x00}, // autoclicker
-        {0x39,0x36,0x33,0x39,0x31,0x3F,0x28,0x00,0,0,0,0},       // clicker
-        {0x2E,0x28,0x33,0x3D,0x3D,0x3F,0x28,0x38,0x35,0x2E,0x00,0}, // triggerbot
-        {0x38,0x23,0x2A,0x3B,0x29,0x29,0x00,0,0,0,0,0},           // bypass
-        {0x39,0x36,0x3F,0x3B,0x34,0x3F,0x28,0x00,0,0,0,0}        // cleaner
+    // Exclude server-side anticheat plugin names from generic Grim matches.
+    if (name_lower.find("grimac") != std::string::npos ||
+        name_lower.find("grim-anticheat") != std::string::npos ||
+        name_lower.find("grim_anticheat") != std::string::npos) {
+        return false;
+    }
+    static const uint8_t kSusXor[][16] = {
+        {0x2D,0x2F,0x28,0x29,0x2E,0x00},                                     // wurst
+        {0x37,0x3F,0x2E,0x3F,0x35,0x28,0x00},                                // meteor
+        {0x38,0x36,0x3F,0x3B,0x39,0x32,0x32,0x3B,0x39,0x31,0x00},            // bleachhack
+        {0x3E,0x35,0x35,0x37,0x29,0x3E,0x3B,0x23,0x00},                      // doomsday
+        {0x2E,0x32,0x2F,0x34,0x3E,0x3F,0x28,0x32,0x3B,0x39,0x31,0x00},       // thunderhack
+        {0x3B,0x28,0x3D,0x35,0x34,0x00},                                     // argon
+        {0x29,0x31,0x36,0x33,0x3D,0x3D,0x3B,0x00},                           // skligga
+        {0x36,0x3B,0x2E,0x2E,0x33,0x3B,0x00},                                // lattia
+        {0x2A,0x28,0x3F,0x29,0x2E,0x33,0x3D,0x3F,0x00},                      // prestige
+        {0x2C,0x3B,0x2A,0x3F,0x00},                                          // vape
+        {0x33,0x34,0x30,0x3F,0x39,0x2E,0x35,0x28,0x00},                      // injector
+        {0x3B,0x2F,0x2E,0x35,0x39,0x36,0x33,0x39,0x31,0x3F,0x28,0x00},       // autoclicker
+        {0x39,0x36,0x33,0x39,0x31,0x3F,0x28,0x00},                           // clicker
+        {0x2E,0x28,0x33,0x3D,0x3D,0x3F,0x28,0x38,0x35,0x2E,0x00},            // triggerbot
+        {0x38,0x23,0x2A,0x3B,0x29,0x29,0x00},                                // bypass
+        {0x39,0x36,0x3F,0x3B,0x34,0x3F,0x28,0x00},                           // cleaner
+        {0x3D,0x28,0x33,0x37,0x39,0x36,0x33,0x3F,0x34,0x2E,0x00},            // grimclient
+        {0x3D,0x28,0x33,0x37,0x36,0x35,0x3B,0x3E,0x3F,0x28,0x00},            // grimloader
+        {0x3D,0x28,0x33,0x37,0x05,0x39,0x36,0x33,0x3F,0x34,0x2E,0x00},       // grim_client
+        {0x29,0x36,0x33,0x34,0x31,0x23,0x00},                                // slinky
+        {0x3E,0x28,0x33,0x2A,0x36,0x33,0x2E,0x3F,0x00},                      // driplite
+        {0x29,0x33,0x36,0x3F,0x34,0x2E,0x39,0x3B,0x2E,0x00},                 // silentcat
+        {0x2D,0x32,0x33,0x2E,0x3F,0x35,0x2F,0x2E,0x00},                      // whiteout
+        {0x31,0x35,0x33,0x3E,0x00},                                          // koid
+        {0x3F,0x34,0x2E,0x28,0x35,0x2A,0x23,0x00},                           // entropy
+        {0x3E,0x28,0x3F,0x3B,0x37,0x39,0x36,0x33,0x3F,0x34,0x2E,0x00},       // dreamclient
+        {0x31,0x3B,0x28,0x37,0x3B,0x39,0x36,0x33,0x3F,0x34,0x2E,0x00}        // karmaclient
     };
     for (const auto& row : kSusXor) {
-        std::string k;
-        for (size_t i = 0; i < 12 && row[i] != 0; ++i) k.push_back(static_cast<char>(row[i] ^ 0x5Au));
+        std::string k = DecodeXor5A(row, sizeof(row));
         if (!k.empty() && name_lower.find(k) != std::string::npos) return true;
     }
     return false;
@@ -860,23 +884,218 @@ void InspectOracleJavaUsage(const ScanContext& ctx, ScanReport& report) {
                 f.confidence = sus_kw ? 88 : 74;
                 f.evidence = WideToUtf8(entry.path().filename().wstring()) + ": " + line;
                 f.timestamp_unix = ts;
-                f.timestamp = FormatUtcIso(ts);
+                f.timestamp = FormatLocalIso(ts);
                 report.findings.push_back(std::move(f));
             }
         }
     }
 }
 
+void InspectDnsCache(const ScanContext& ctx, ScanReport& report) {
+    struct DnsCacheEntryNode {
+        DnsCacheEntryNode* pNext;
+        PWSTR pszName;
+        USHORT wType;
+        USHORT wDataLength;
+        ULONG dwFlags;
+    };
+    using FnDnsGetCacheDataTable = BOOL(WINAPI*)(DnsCacheEntryNode**);
+    using FnDnsFree = VOID(WINAPI*)(PVOID, int);
+
+    HMODULE h_dns = LoadLibraryW(L"dnsapi.dll");
+    if (!h_dns) return;
+    auto fn_table = reinterpret_cast<FnDnsGetCacheDataTable>(GetProcAddress(h_dns, "DnsGetCacheDataTable"));
+    auto fn_free = reinterpret_cast<FnDnsFree>(GetProcAddress(h_dns, "DnsFree"));
+    if (!fn_table || !fn_free) {
+        FreeLibrary(h_dns);
+        return;
+    }
+
+    static const uint8_t kCheatDomXor[][24] = {
+        {0x3D,0x28,0x33,0x37,0x39,0x36,0x33,0x3F,0x34,0x2E,0x74,0x2A,0x36,0x00}, // grimclient.pl
+        {0x3D,0x28,0x33,0x37,0x39,0x36,0x33,0x3F,0x34,0x2E,0x74,0x3F,0x2F,0x00}, // grimclient.eu
+        {0x2C,0x3B,0x2A,0x3F,0x74,0x3D,0x3D,0x00},                               // vape.gg
+        {0x35,0x34,0x36,0x33,0x34,0x3F,0x74,0x2C,0x3B,0x2A,0x3F,0x74,0x3D,0x3D,0x00}, // online.vape.gg
+        {0x3E,0x28,0x33,0x2A,0x74,0x3D,0x3D,0x00},                               // drip.gg
+        {0x34,0x3F,0x2C,0x3F,0x28,0x36,0x3B,0x39,0x31,0x74,0x33,0x34,0x00},      // neverlack.in
+        {0x29,0x36,0x33,0x34,0x31,0x23,0x74,0x3D,0x3D,0x00},                     // slinky.gg
+        {0x3E,0x35,0x35,0x37,0x29,0x3E,0x3B,0x23,0x39,0x36,0x33,0x3F,0x34,0x2E,0x74,0x39,0x35,0x37,0x00}, // doomsdayclient.com
+        {0x3E,0x35,0x35,0x37,0x29,0x3E,0x3B,0x23,0x39,0x36,0x33,0x3F,0x34,0x2E,0x74,0x34,0x3F,0x2E,0x00}, // doomsdayclient.net
+        {0x2A,0x28,0x3F,0x29,0x2E,0x33,0x3D,0x3F,0x39,0x36,0x33,0x3F,0x34,0x2E,0x74,0x2C,0x33,0x2A,0x00}, // prestigeclient.vip
+        {0x3F,0x34,0x2E,0x28,0x35,0x2A,0x23,0x74,0x39,0x36,0x2F,0x38,0x00},      // entropy.club
+        {0x3E,0x28,0x3F,0x3B,0x37,0x39,0x36,0x33,0x3F,0x34,0x2E,0x74,0x22,0x23,0x20,0x00}, // dreamclient.xyz
+        {0x2D,0x32,0x33,0x2E,0x3F,0x35,0x2F,0x2E,0x74,0x36,0x35,0x36,0x00},      // whiteout.lol
+        {0x38,0x35,0x20,0x3F,0x74,0x3E,0x3F,0x2C,0x00},                          // boze.dev
+        {0x3C,0x2F,0x2E,0x2F,0x28,0x3F,0x39,0x36,0x33,0x3F,0x34,0x2E,0x74,0x34,0x3F,0x2E,0x00}, // futureclient.net
+        {0x31,0x3B,0x28,0x37,0x3B,0x74,0x28,0x33,0x2A,0x00},                     // karma.rip
+        {0x28,0x2F,0x29,0x32,0x3F,0x28,0x32,0x3B,0x39,0x31,0x74,0x35,0x28,0x3D,0x00} // rusherhack.org
+    };
+
+    std::vector<std::string> domains;
+    domains.reserve(std::size(kCheatDomXor));
+    for (const auto& row : kCheatDomXor) {
+        domains.push_back(DecodeXor5A(row, sizeof(row)));
+    }
+
+    DnsCacheEntryNode* head = nullptr;
+    if (!fn_table(&head) || !head) {
+        FreeLibrary(h_dns);
+        return;
+    }
+
+    std::vector<std::string> seen;
+    DnsCacheEntryNode* cur = head;
+    while (cur) {
+        DnsCacheEntryNode* next = cur->pNext;
+        if (cur->pszName) {
+            std::string name_low = ToLowerAscii(WideToUtf8(cur->pszName));
+            if (seen.size() < 15) {
+                for (const auto& dom : domains) {
+                    bool exact = (name_low == dom);
+                    bool sub = (name_low.size() > dom.size() + 1 &&
+                                name_low.compare(name_low.size() - dom.size(), dom.size(), dom) == 0 &&
+                                name_low[name_low.size() - dom.size() - 1] == '.');
+                    if (exact || sub) {
+                        if (std::find(seen.begin(), seen.end(), name_low) == seen.end()) {
+                            seen.push_back(name_low);
+                            Finding f;
+                            f.module = "Forensics";
+                            f.signature_id = "for_dns_cache_cheat";
+                            f.name = "Cached Cheat Domain Lookup: " + name_low;
+                            f.severity = Severity::Detected;
+                            f.confidence = 92;
+                            f.evidence = "Local Windows DNS resolver cache contains query for known client/loader domain: " + name_low;
+                            f.timestamp = FormatLocalIso(ctx.scan_start_utc_sec);
+                            report.findings.push_back(std::move(f));
+                        }
+                        break;
+                    }
+                }
+            }
+            fn_free(cur->pszName, 0); // DnsFreeFlat = 0
+        }
+        fn_free(cur, 0);
+        cur = next;
+    }
+    FreeLibrary(h_dns);
+}
+
+bool IsBenignDeletedRuntimeExe(const std::string& low) {
+    static const char* kBenign[] = {
+        "setup", "install", "update", "unins", "chrome", "msedge", "firefox",
+        "discord", "steam", "nvidia", "amd", "intel", "microsoft", "windows",
+        "msiexec", "vcredist", "vc_redist", "dotnet", "java", "javaw",
+        "prism", "lunar", "badlion", "feather", "modrinth", "curseforge",
+        "obs", "medal", "overwolf", "rtss", "7z", "winrar", "starscanner",
+        "winget", "choco", "npm", "node", "python", "git", "code", "cmake",
+        "cl.exe", "link.exe", "msbuild"
+    };
+    for (const char* b : kBenign) {
+        if (low.find(b) != std::string::npos) return true;
+    }
+    return false;
+}
+
+void InspectBamExecutions(const ScanContext& ctx, ScanReport& report) {
+    HKEY h_root = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\bam\\State\\UserSettings",
+                      0, KEY_READ, &h_root) != ERROR_SUCCESS) {
+        return;
+    }
+
+    uint64_t mc_start = 0;
+    if (!ctx.mc_instances.empty()) mc_start = ctx.mc_instances[0].mc_start_utc_sec;
+    int cheat_hits = 0;
+    int del_hits = 0;
+    std::error_code ec;
+
+    for (DWORD sub_i = 0; sub_i < 64 && (cheat_hits < 10 || del_hits < 10); ++sub_i) {
+        wchar_t sub_name[256]{};
+        DWORD sub_len = 256;
+        if (RegEnumKeyExW(h_root, sub_i, sub_name, &sub_len, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) {
+            break;
+        }
+        HKEY h_sid = nullptr;
+        if (RegOpenKeyExW(h_root, sub_name, 0, KEY_READ, &h_sid) != ERROR_SUCCESS) continue;
+
+        for (DWORD val_i = 0; val_i < 1024 && (cheat_hits < 10 || del_hits < 10); ++val_i) {
+            wchar_t val_name[1024]{};
+            DWORD val_len = 1024;
+            DWORD reg_type = 0;
+            uint8_t val_data[64]{};
+            DWORD data_len = sizeof(val_data);
+            LSTATUS st = RegEnumValueW(h_sid, val_i, val_name, &val_len, nullptr, &reg_type, val_data, &data_len);
+            if (st == ERROR_NO_MORE_ITEMS) break;
+            if (st != ERROR_SUCCESS || reg_type != REG_BINARY || data_len < 8 || val_len < 4) continue;
+
+            FILETIME ft{};
+            std::memcpy(&ft.dwLowDateTime, val_data, 4);
+            std::memcpy(&ft.dwHighDateTime, val_data + 4, 4);
+            uint64_t ts = FileTimeToUnixSeconds(ft);
+            if (!IsTimestampRecent(ts, ctx)) continue;
+
+            std::wstring raw_path(val_name, val_len);
+            std::wstring dos_path = NtDevicePathToDosPath(raw_path);
+            if (dos_path.empty()) dos_path = raw_path;
+
+            std::string display_path = RedactPath(WideToUtf8(dos_path), ctx.username_lower);
+            std::string path_low = ToLowerAscii(WideToUtf8(dos_path));
+            std::string fname = WideToUtf8(fs::path(dos_path).filename().wstring());
+            std::string fname_low = ToLowerAscii(fname);
+            if (fname_low.rfind("starscanner_", 0) == 0 || path_low.rfind("c:\\windows\\", 0) == 0) continue;
+
+            if (LooksLikeKnownSuspiciousName(fname_low) && cheat_hits < 10) {
+                ++cheat_hits;
+                Finding f;
+                f.module = "Forensics";
+                f.signature_id = "for_bam_cheat_exe";
+                f.name = "BAM Executed Known Client/Loader: " + fname;
+                f.severity = Severity::Detected;
+                f.confidence = 92;
+                f.evidence = "Windows BAM execution record: " + display_path;
+                f.timestamp_unix = ts;
+                f.timestamp = FormatRelativeToMc(ts, mc_start);
+                report.findings.push_back(std::move(f));
+                continue;
+            }
+
+            if (del_hits < 10 && mc_start > 0 && ts >= mc_start &&
+                !dos_path.empty() && dos_path.size() > 2 && dos_path[1] == L':' &&
+                !fs::exists(dos_path, ec) && !IsBenignDeletedRuntimeExe(path_low)) {
+                ++del_hits;
+                Finding f;
+                f.module = "Forensics";
+                f.signature_id = "for_bam_deleted_exe";
+                f.name = "Self-Deleted Executable After MC Launch: " + fname;
+                f.severity = Severity::Suspicious;
+                f.confidence = 80;
+                f.evidence = "Executed via Windows BAM after MC launch and no longer exists on disk: " + display_path;
+                f.timestamp_unix = ts;
+                f.timestamp = FormatRelativeToMc(ts, mc_start);
+                report.findings.push_back(std::move(f));
+            }
+        }
+        RegCloseKey(h_sid);
+    }
+    RegCloseKey(h_root);
+}
+
 } // namespace
 
 void RunForensicsModule(const ScanContext& ctx, ScanReport& report, const ProgressCallback& progress) {
-    if (ctx.mc_instances.empty()) {
-        if (progress) progress(100, "5/6: Active-instance journal skipped.");
-        return;
+    if (!ctx.mc_instances.empty()) {
+        if (progress) progress(5, "5/6: Reading active-instance NTFS USN Journal...");
+        InspectUsnJournal(ctx, report, progress);
+    } else {
+        if (progress) progress(65, "5/6: Active-instance journal skipped.");
     }
-    if (progress) progress(5, "5/6: Reading active-instance NTFS USN Journal...");
-    InspectUsnJournal(ctx, report, progress);
-    if (progress) progress(100, "5/6: Active-instance journal complete.");
+    if (progress) progress(75, "5/6: Inspecting local DNS cache for client lookups...");
+    InspectDnsCache(ctx, report);
+    if (progress) progress(88, "5/6: Checking Windows BAM execution records...");
+    InspectBamExecutions(ctx, report);
+    if (progress) progress(95, "5/6: Checking Oracle JRE usage logs...");
+    InspectOracleJavaUsage(ctx, report);
+    if (progress) progress(100, "5/6: Forensics complete.");
 }
 
 } // namespace star

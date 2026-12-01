@@ -5,7 +5,9 @@
 #include <tlhelp32.h>
 #include <winternl.h>
 #include <algorithm>
+#include <cctype>
 #include <filesystem>
+#include <fstream>
 #include <vector>
 
 namespace star {
@@ -102,6 +104,122 @@ bool GetProcessCommandLine(DWORD pid, std::string& out_cmd, std::string& out_exe
     return true;
 }
 
+bool GetProcessWorkingDirectory(DWORD pid, std::string& out_cwd) {
+    out_cwd.clear();
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    auto fn = ntdll ? reinterpret_cast<FnNtQueryInformationProcess>(GetProcAddress(ntdll, "NtQueryInformationProcess")) : nullptr;
+    if (!fn) return false;
+
+    UniqueHandle proc(OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid));
+    if (!proc.valid()) return false;
+
+    PROCESS_BASIC_INFORMATION pbi{};
+    ULONG ret = 0;
+    if (fn(proc.get(), ProcessBasicInformation, &pbi, sizeof(pbi), &ret) != 0 || !pbi.PebBaseAddress) {
+        return false;
+    }
+
+    PEB peb{};
+    SIZE_T bytes_read = 0;
+    if (!ReadProcessMemory(proc.get(), pbi.PebBaseAddress, &peb, sizeof(peb), &bytes_read) || !peb.ProcessParameters) {
+        return false;
+    }
+
+    // x64 RTL_USER_PROCESS_PARAMETERS holds CurrentDirectory.DosPath at offset 0x38.
+    uint8_t raw_params[128]{};
+    if (!ReadProcessMemory(proc.get(), peb.ProcessParameters, raw_params, sizeof(raw_params), &bytes_read) || bytes_read < 0x48) {
+        return false;
+    }
+    const auto* dos_path = reinterpret_cast<const UNICODE_STRING*>(raw_params + 0x38);
+    if (dos_path->Length == 0 || dos_path->Length > 2048 || (dos_path->Length % sizeof(wchar_t)) != 0 || !dos_path->Buffer) {
+        return false;
+    }
+
+    std::wstring wcwd;
+    if (!ReadRemoteUnicodeString(proc.get(), *dos_path, wcwd) || wcwd.empty()) return false;
+    while (wcwd.size() > 3 && (wcwd.back() == L'\\' || wcwd.back() == L'/')) {
+        wcwd.pop_back();
+    }
+    out_cwd = WideToUtf8(wcwd);
+    return !out_cwd.empty();
+}
+
+std::string ReadHeadBytesUtf8(const fs::path& p, size_t max_bytes) {
+    std::ifstream ifs(p, std::ios::binary);
+    if (!ifs.is_open()) return {};
+    std::string buf(max_bytes, '\0');
+    ifs.read(buf.data(), static_cast<std::streamsize>(max_bytes));
+    buf.resize(static_cast<size_t>(ifs.gcount()));
+    return buf;
+}
+
+bool IsPlausibleMcUsername(const std::string& s) {
+    if (s.empty() || s.size() > 32) return false;
+    for (unsigned char c : s) {
+        if (std::isalnum(c) || c == '_' || c == '.' || c == '-') continue;
+        return false;
+    }
+    return true;
+}
+
+std::string ExtractMmcMinecraftVersion(const fs::path& instance_root) {
+    std::error_code ec;
+    fs::path mmc = instance_root / L"mmc-pack.json";
+    if (!fs::exists(mmc, ec)) return {};
+    std::string txt = ReadHeadBytesUtf8(mmc, 64 * 1024);
+    if (txt.empty()) return {};
+
+    size_t uid_pos = txt.find("\"net.minecraft\"");
+    if (uid_pos == std::string::npos) return {};
+    size_t obj_start = txt.rfind('{', uid_pos);
+    size_t obj_end = txt.find('}', uid_pos);
+    if (obj_start == std::string::npos || obj_end == std::string::npos || obj_end <= obj_start) return {};
+
+    std::string slice = txt.substr(obj_start, obj_end - obj_start);
+    size_t vkey = slice.find("\"version\"");
+    if (vkey == std::string::npos) return {};
+    size_t colon = slice.find(':', vkey + 9);
+    if (colon == std::string::npos) return {};
+    size_t q1 = slice.find('"', colon + 1);
+    if (q1 == std::string::npos) return {};
+    size_t q2 = slice.find('"', q1 + 1);
+    if (q2 == std::string::npos || q2 <= q1 + 1) return {};
+    std::string ver = slice.substr(q1 + 1, q2 - q1 - 1);
+    return (ver.size() <= 32) ? ver : std::string();
+}
+
+void EnrichFromLatestLog(const fs::path& game_dir, EnvironmentInfo& env) {
+    if (env.account_name != "Unknown Account" && !env.mc_version.empty()) return;
+    std::error_code ec;
+    fs::path log_p = game_dir / L"logs" / L"latest.log";
+    if (!fs::exists(log_p, ec)) return;
+    std::string head = ReadHeadBytesUtf8(log_p, 16 * 1024);
+    if (head.empty()) return;
+
+    auto extract_token_after = [&](const char* marker) -> std::string {
+        size_t pos = head.find(marker);
+        if (pos == std::string::npos) return {};
+        pos += std::strlen(marker);
+        while (pos < head.size() && (head[pos] == ' ' || head[pos] == '\t')) ++pos;
+        size_t end = pos;
+        while (end < head.size() && head[end] != '\r' && head[end] != '\n' &&
+               head[end] != ' ' && head[end] != '\t' && head[end] != ')' && head[end] != ',') {
+            ++end;
+        }
+        return (end > pos) ? head.substr(pos, end - pos) : std::string();
+    };
+
+    if (env.account_name == "Unknown Account") {
+        std::string user = extract_token_after("Setting user: ");
+        if (IsPlausibleMcUsername(user)) env.account_name = user;
+    }
+    if (env.mc_version.empty()) {
+        std::string ver = extract_token_after("Loading Minecraft ");
+        if (ver.empty()) ver = extract_token_after("Minecraft Version: ");
+        if (!ver.empty() && ver.size() <= 32) env.mc_version = ver;
+    }
+}
+
 std::vector<std::string> SplitArgs(const std::string& cmd) {
     std::vector<std::string> args;
     std::string cur;
@@ -190,6 +308,7 @@ bool IsAllowlistedAgent(const std::string& agent_arg, const DecryptedMetadata& m
 } // namespace
 
 bool IsMinecraftClientCommandLine(const std::string& cmd_lower) {
+    std::string norm = ToLowerAscii(cmd_lower);
     // Dedicated servers and other JVM processes routinely carry "minecraft" tokens
     // (e.g. Paper sets -Dminecraft.api.*), so a bare "minecraft" match is not enough.
     static const char* kServerMarkers[] = {
@@ -198,7 +317,7 @@ bool IsMinecraftClientCommandLine(const std::string& cmd_lower) {
         "net.minecraftforge.server"
     };
     for (const char* m : kServerMarkers) {
-        if (cmd_lower.find(m) != std::string::npos) return false;
+        if (norm.find(m) != std::string::npos) return false;
     }
 
     // Genuine client launches: launcher-provided game arguments or a client main class.
@@ -206,10 +325,12 @@ bool IsMinecraftClientCommandLine(const std::string& cmd_lower) {
         "--gamedir", "--assetindex", "--username", "--uuid",
         "net.minecraft.client", "knotclient",
         "net.minecraft.launchwrapper.launch",
-        "forgeclient", "fabricclient", "neoforgeclient", "quiltclient"
+        "forgeclient", "fabricclient", "neoforgeclient", "quiltclient",
+        "org.prismlauncher.entrypoint", "org.multimc.entrypoint",
+        "org.polymc.entrypoint", "newlaunch.jar"
     };
     for (const char* m : kClientMarkers) {
-        if (cmd_lower.find(m) != std::string::npos) return true;
+        if (norm.find(m) != std::string::npos) return true;
     }
     return false;
 }
@@ -257,6 +378,7 @@ std::vector<EnvironmentInfo> DiscoverMinecraftInstances(const ScanContext& ctx, 
         env.start_time_str = FormatLocalTime(start_sec) + " (" + FormatUptimeDuration(start_sec, now_sec) + ")";
 
         auto args = SplitArgs(cmd);
+        std::string lib_path;
         for (size_t i = 0; i < args.size(); ++i) {
             const std::string& a = args[i];
             std::string a_low = ToLowerAscii(a);
@@ -280,6 +402,7 @@ std::vector<EnvironmentInfo> DiscoverMinecraftInstances(const ScanContext& ctx, 
             } else if (a_low == "--gamedir" && i + 1 < args.size()) {
                 env.game_dir = args[++i];
             } else if (take_kv("--gamedir", env.game_dir)) {
+            } else if (take_kv("-djava.library.path", lib_path)) {
             } else if (!a.empty() && a[0] == '-') {
                 if (env.jvm_args.size() < 48) env.jvm_args.push_back(a);
             }
@@ -287,8 +410,38 @@ std::vector<EnvironmentInfo> DiscoverMinecraftInstances(const ScanContext& ctx, 
 
         if (env.account_name.empty()) env.account_name = "Unknown Account";
         if (env.game_dir.empty()) {
-            std::string appdata_mc = ExpandEnvVarsUtf8(L"%APPDATA%\\.minecraft");
-            if (!appdata_mc.empty()) env.game_dir = appdata_mc;
+            std::string cwd;
+            std::error_code ec;
+            if (GetProcessWorkingDirectory(pe.th32ProcessID, cwd)) {
+                fs::path cp = fs::path(Utf8ToWide(cwd));
+                std::string cwd_low = ToLowerAscii(cwd);
+                std::string leaf_low = ToLowerAscii(WideToUtf8(cp.filename().wstring()));
+                bool looks_like_game_dir =
+                    fs::exists(cp / L"mods", ec) ||
+                    fs::exists(cp / L"logs", ec) ||
+                    fs::exists(cp / L"options.txt", ec) ||
+                    leaf_low == ".minecraft" || leaf_low == "minecraft" ||
+                    cwd_low.find("prismlauncher") != std::string::npos ||
+                    cwd_low.find("multimc") != std::string::npos ||
+                    cwd_low.find("polymc") != std::string::npos ||
+                    cwd_low.find("\\instances\\") != std::string::npos;
+                if (fs::exists(cp, ec) && looks_like_game_dir) {
+                    env.game_dir = cwd;
+                }
+            }
+            if (env.game_dir.empty() && !lib_path.empty()) {
+                fs::path lp_parent = fs::path(Utf8ToWide(lib_path)).parent_path();
+                if (!lp_parent.empty()) {
+                    fs::path cand1 = lp_parent / L".minecraft";
+                    fs::path cand2 = lp_parent / L"minecraft";
+                    if (fs::exists(cand1, ec)) env.game_dir = WideToUtf8(cand1.wstring());
+                    else if (fs::exists(cand2, ec)) env.game_dir = WideToUtf8(cand2.wstring());
+                }
+            }
+            if (env.game_dir.empty()) {
+                std::string appdata_mc = ExpandEnvVarsUtf8(L"%APPDATA%\\.minecraft");
+                if (!appdata_mc.empty()) env.game_dir = appdata_mc;
+            }
         }
 
         if (!env.game_dir.empty()) {
@@ -298,6 +451,10 @@ std::vector<EnvironmentInfo> DiscoverMinecraftInstances(const ScanContext& ctx, 
             fs::path vp = gd / L"versions";
             if (fs::exists(mp, ec)) env.mods_dir = WideToUtf8(mp.wstring());
             if (fs::exists(vp, ec)) env.versions_dir = WideToUtf8(vp.wstring());
+            if (env.mc_version.empty()) {
+                env.mc_version = ExtractMmcMinecraftVersion(gd.parent_path());
+            }
+            EnrichFromLatestLog(gd, env);
         }
 
         env.launcher = DetectLauncher(cmd_lower, ToLowerAscii(env.game_dir), ToLowerAscii(exe_path));
