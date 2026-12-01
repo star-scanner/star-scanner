@@ -52,10 +52,14 @@ std::string DecodeXor5A(const uint8_t* row, size_t max_len) {
 }
 
 bool LooksLikeKnownSuspiciousName(const std::string& name_lower) {
-    // Exclude server-side anticheat plugin names from generic Grim matches.
+    // Exclude server-side anticheat plugin names and benign log/memory-cleaner utility mods.
     if (name_lower.find("grimac") != std::string::npos ||
         name_lower.find("grim-anticheat") != std::string::npos ||
-        name_lower.find("grim_anticheat") != std::string::npos) {
+        name_lower.find("grim_anticheat") != std::string::npos ||
+        name_lower.find("logcleaner") != std::string::npos ||
+        name_lower.find("cachecleaner") != std::string::npos ||
+        name_lower.find("crashcleaner") != std::string::npos ||
+        name_lower.find("memorycleaner") != std::string::npos) {
         return false;
     }
     static const uint8_t kSusXor[][16] = {
@@ -774,6 +778,15 @@ void InspectUsnJournal(const ScanContext& ctx, ScanReport& report, const Progres
 
                         std::string ts_str = FormatLocalIso(ts);
                         std::string rel_mc = FormatRelativeToMc(ts, mc_start_sec);
+                        bool sus_drop_name = LooksLikeKnownSuspiciousName(nl) || LooksLikeKnownSuspiciousName(old_name_low);
+
+                        // Skip pre-launch launcher staging/renames/replaces so OneClient/Modrinth/Prism
+                        // modpack syncs do not flood Overview (700+) and Journal (120).
+                        if (!after_launch && !sus_drop_name && !(in_active && action == "Deleted")) {
+                            off += rec->RecordLength;
+                            continue;
+                        }
+
                         std::string dedup_key = action + "|" + ToLowerAscii(display_path) + "|" + ts_str.substr(0, 16);
                         if (!action.empty() && !seen_entries.count(dedup_key)) {
                             seen_entries[dedup_key] = true;
@@ -789,29 +802,32 @@ void InspectUsnJournal(const ScanContext& ctx, ScanReport& report, const Progres
                             dr.after_mc_launch = after_launch;
                             usn_entries.push_back(dr);
 
-                            bool sus_drop_name = LooksLikeKnownSuspiciousName(nl) || LooksLikeKnownSuspiciousName(old_name_low);
                             if (in_active && (is_jar || display_path.find(".jar") != std::string::npos)) {
-                                Finding f;
-                                f.module = "Forensics";
-                                f.signature_id = "for_active_instance_jar_" + ToLowerAscii(action);
-                                f.name = "Active Instance JAR " + action + (after_launch ? " (After MC Launch!): " : ": ") + name;
-                                f.severity = after_launch ? Severity::Detected : Severity::Suspicious;
-                                f.confidence = after_launch ? 88 : 78;
-                                f.evidence = "USN Journal inside open Minecraft instance (" + action + "): " + display_path;
-                                f.timestamp_unix = ts;
-                                f.timestamp = ts_str;
-                                report.findings.push_back(std::move(f));
+                                if (after_launch || sus_drop_name) {
+                                    Finding f;
+                                    f.module = "Forensics";
+                                    f.signature_id = "for_active_instance_jar_" + ToLowerAscii(action);
+                                    f.name = "Active Instance JAR " + action + (after_launch ? " (After MC Launch!): " : ": ") + name;
+                                    f.severity = after_launch ? Severity::Detected : Severity::Suspicious;
+                                    f.confidence = after_launch ? 88 : 78;
+                                    f.evidence = "USN Journal inside open Minecraft instance (" + action + "): " + display_path;
+                                    f.timestamp_unix = ts;
+                                    f.timestamp = ts_str;
+                                    report.findings.push_back(std::move(f));
+                                }
                             } else if (in_active && is_exe_dll) {
-                                Finding f;
-                                f.module = "Forensics";
-                                f.signature_id = "for_active_instance_bin_" + ToLowerAscii(action);
-                                f.name = "Active Instance Binary " + action + (after_launch ? " (After MC Launch!): " : ": ") + name;
-                                f.severity = after_launch ? Severity::Detected : Severity::Suspicious;
-                                f.confidence = after_launch ? 90 : 80;
-                                f.evidence = "USN Journal inside open Minecraft instance (" + action + " .exe/.dll): " + display_path;
-                                f.timestamp_unix = ts;
-                                f.timestamp = ts_str;
-                                report.findings.push_back(std::move(f));
+                                if (after_launch || sus_drop_name) {
+                                    Finding f;
+                                    f.module = "Forensics";
+                                    f.signature_id = "for_active_instance_bin_" + ToLowerAscii(action);
+                                    f.name = "Active Instance Binary " + action + (after_launch ? " (After MC Launch!): " : ": ") + name;
+                                    f.severity = after_launch ? Severity::Detected : Severity::Suspicious;
+                                    f.confidence = after_launch ? 90 : 80;
+                                    f.evidence = "USN Journal inside open Minecraft instance (" + action + " .exe/.dll): " + display_path;
+                                    f.timestamp_unix = ts;
+                                    f.timestamp = ts_str;
+                                    report.findings.push_back(std::move(f));
+                                }
                             } else if (!in_active && (after_launch || sus_drop_name)) {
                                 Finding f;
                                 f.module = "Forensics";
@@ -832,8 +848,8 @@ void InspectUsnJournal(const ScanContext& ctx, ScanReport& report, const Progres
         }
     }
 
-    // Keep the most recent 120 USN entries (newest first)
-    size_t start_idx = (usn_entries.size() > 120) ? (usn_entries.size() - 120) : 0;
+    // Keep the most recent 60 USN entries (newest first)
+    size_t start_idx = (usn_entries.size() > 60) ? (usn_entries.size() - 60) : 0;
     for (size_t i = usn_entries.size(); i > start_idx; --i) {
         report.deleted_renamed.push_back(std::move(usn_entries[i - 1]));
     }

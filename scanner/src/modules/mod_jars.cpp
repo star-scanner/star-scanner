@@ -175,7 +175,9 @@ bool IsKnownSafeNativeInJar(const std::string& fname_low) {
         "lwjgl", "jna", "jnidispatch", "sqlite", "opus", "rnnoise", "openal",
         "glfw", "jemalloc", "stb", "tinyfd", "freetype", "discord_game_sdk", "shaderc",
         "libopus4j", "librnnoise4j", "libspeex4j", "liblame4j", "c2me-opts-natives",
-        "jansi", "netty_transport", "oshi", "vulkan", "tracy_native", "dawn-profiling-agent"
+        "jansi", "netty_transport", "oshi", "vulkan", "tracy_native", "dawn-profiling-agent",
+        "attach_hotspot_windows.dll", "libgcc_s_seh-1.dll", "libstdc++-6.dll",
+        "libwinpthread-1.dll", "tokenizers.dll", "eos_jni.dll"
     };
     for (const char* s : kSafeNatives) {
         if (fname_low.find(s) != std::string::npos) return true;
@@ -300,6 +302,7 @@ void InspectMixinJson(const std::string& json_text, JarAnalysisState& state) {
     std::string pkg = root.Get("package") ? root.Get("package")->AsString() : "";
     std::string pkg_slash = pkg;
     std::replace(pkg_slash.begin(), pkg_slash.end(), '.', '/');
+    if (IsOfficialBenignMixinPackage(ToLowerAscii(pkg_slash))) return;
 
     auto collect_list = [&](const char* key) {
         const JsonValue* v = root.Get(key);
@@ -308,8 +311,11 @@ void InspectMixinJson(const std::string& json_text, JarAnalysisState& state) {
             std::string mname = item.AsString();
             if (mname.empty()) continue;
             std::string full = pkg_slash.empty() ? mname : (pkg_slash + "/" + mname);
+            std::replace(full.begin(), full.end(), '.', '/');
             if (IsOfficialBenignMixinPackage(ToLowerAscii(full))) continue;
-            if (ClassifyMixinTarget(full) == MixinTargetRisk::SuspiciousCombatOrInput) {
+            std::string mname_slash = mname;
+            std::replace(mname_slash.begin(), mname_slash.end(), '.', '/');
+            if (ClassifyMixinTarget(mname_slash) == MixinTargetRisk::SuspiciousCombatOrInput) {
                 state.sensitive_mixin_targets.push_back("mixin:" + full);
             }
         }
@@ -499,6 +505,17 @@ void AnalyzeZipEntriesRecursive(
             bool has_java_system = false;
             bool has_load_sym = false;
 
+            bool has_modify_or_cancel = false;
+            bool has_reach_target = false;
+            std::string reach_sym;
+            bool has_velocity_target = false;
+            std::string vel_sym;
+            bool has_auto_attack_trigger = false;
+            bool has_aim_rot = false;
+            bool has_aim_math = false;
+            bool has_click_slot = false;
+            bool has_combat_item = false;
+
             for (const auto& u : cls.utf8_constants) {
                 ScanStringDirect(u, sig_engine.ac, hits);
                 if (signatures_only || exempt_lib) continue;
@@ -536,31 +553,143 @@ void AnalyzeZipEntriesRecursive(
                     has_crypto = true;
                 }
 
-                if (!skip_dawn_heuristics && is_mixin_class && !IsOfficialBenignMixinPackage(cls_low) &&
-                    (ul.find("net/minecraft/") != std::string::npos || ul.find("method_") != std::string::npos ||
-                     ul.find("getentityinteractionrange") != std::string::npos)) {
-                    bool intermediary_combat =
-                        ContainsMethodToken(ul, "method_2918") ||
-                        ContainsMethodToken(ul, "method_1536") ||
-                        ContainsMethodToken(ul, "method_55754") ||
-                        ContainsMethodToken(ul, "method_5871") ||
-                        ContainsMethodToken(ul, "class_2824") ||
-                        ul.find("getentityinteractionrange") != std::string::npos;
-                    if (intermediary_combat || ClassifyMixinTarget(ul) == MixinTargetRisk::SuspiciousCombatOrInput) {
-                        if (state.sensitive_mixin_targets.size() < 12) {
-                            state.sensitive_mixin_targets.push_back(cls.class_name + " -> " + u);
-                        }
-                    }
+                // Concrete bytecode modification / automation markers
+                if (ul.find("setreturnvalue") != std::string::npos ||
+                    ul.find("modifyreturnvalue") != std::string::npos ||
+                    ul.find("modifyconstant") != std::string::npos ||
+                    ul.find("modifyvariable") != std::string::npos ||
+                    ul.find("modifyarg") != std::string::npos ||
+                    ul.find("redirect") != std::string::npos ||
+                    ul.find("cancel") != std::string::npos ||
+                    ul.find("expand") != std::string::npos ||
+                    ul.find("inflate") != std::string::npos) {
+                    has_modify_or_cancel = true;
+                }
+                if (ContainsMethodToken(ul, "method_55754") ||
+                    ul.find("getentityinteractionrange") != std::string::npos ||
+                    ContainsMethodToken(ul, "method_5871") ||
+                    ul.find("gettargetingmargin") != std::string::npos ||
+                    ul.find("gettargetmargain") != std::string::npos ||
+                    ul.find("getboundingbox") != std::string::npos) {
+                    has_reach_target = true;
+                    if (reach_sym.empty()) reach_sym = u;
+                }
+                if (ul.find("setvelocity") != std::string::npos ||
+                    ul.find("lerpmotion") != std::string::npos ||
+                    ul.find("knockback") != std::string::npos ||
+                    ul.find("class_2743") != std::string::npos ||
+                    ul.find("entityvelocityupdates2cpacket") != std::string::npos) {
+                    has_velocity_target = true;
+                    if (vel_sym.empty()) vel_sym = u;
+                }
+                if (ul.find("crosshairtarget") != std::string::npos ||
+                    ul.find("entityhitresult") != std::string::npos ||
+                    ul.find("class_3966") != std::string::npos ||
+                    ul.find("gettargetedentity") != std::string::npos ||
+                    ul.find("ontick") != std::string::npos ||
+                    ul.find("scheduledexecutor") != std::string::npos ||
+                    ul.find("java/util/timer") != std::string::npos) {
+                    has_auto_attack_trigger = true;
+                }
+                if (ul.find("setyaw") != std::string::npos ||
+                    ul.find("setpitch") != std::string::npos ||
+                    ul.find("changelookdirection") != std::string::npos) {
+                    has_aim_rot = true;
+                }
+                if (ul.find("atan2") != std::string::npos ||
+                    ul.find("hypot") != std::string::npos ||
+                    ul.find("getentities") != std::string::npos ||
+                    ul.find("entityhitresult") != std::string::npos) {
+                    has_aim_math = true;
+                }
+                if (ul.find("clickslot") != std::string::npos ||
+                    ContainsMethodToken(ul, "method_2906")) {
+                    has_click_slot = true;
+                }
+                if (ul.find("totem_of_undying") != std::string::npos ||
+                    ul.find("end_crystal") != std::string::npos ||
+                    ul.find("respawn_anchor") != std::string::npos) {
+                    has_combat_item = true;
                 }
             }
 
             if (!signatures_only && !exempt_lib && !state.is_official_fabric_or_opt) {
                 if (has_java_system && has_load_sym) state.has_system_load_call = true;
-                if (!skip_dawn_heuristics && has_timer && has_attack_or_packet && state.timer_attack_or_packet_hits.size() < 6) {
-                    state.timer_attack_or_packet_hits.push_back(cls.class_name);
+                if (!skip_dawn_heuristics && !IsOfficialBenignMixinPackage(cls_low)) {
+                    bool skip_debug_or_render =
+                        cls_low.find("debug") != std::string::npos ||
+                        cls_low.find("render") != std::string::npos ||
+                        cls_low.find("hud") != std::string::npos ||
+                        cls_low.find("event") != std::string::npos;
+
+                    if (is_mixin_class && has_reach_target && has_modify_or_cancel &&
+                        !skip_debug_or_render && state.sensitive_mixin_targets.size() < 12) {
+                        state.sensitive_mixin_targets.push_back(
+                            "Reach / Hitbox modification (" + cls.class_name + " -> " + reach_sym + ")");
+                    }
+                    if (is_mixin_class && has_velocity_target && has_modify_or_cancel &&
+                        !skip_debug_or_render && state.sensitive_mixin_targets.size() < 12) {
+                        state.sensitive_mixin_targets.push_back(
+                            "Velocity / Knockback modification (" + cls.class_name + " -> " + vel_sym + ")");
+                    }
+                    bool has_attack_method_ref = false;
+                    for (const auto& u : cls.utf8_constants) {
+                        std::string ul = ToLowerAscii(u);
+                        if (ContainsMethodToken(ul, "method_2918") ||
+                            ContainsMethodToken(ul, "method_1536") ||
+                            ContainsMethodToken(ul, "class_2824") ||
+                            ul.find("playerinteractentityc2spacket") != std::string::npos ||
+                            ((ul.find("clientplayerinteractionmanager") != std::string::npos ||
+                              ul.find("class_636") != std::string::npos) &&
+                             ul.find("attackentity") != std::string::npos)) {
+                            has_attack_method_ref = true;
+                            break;
+                        }
+                    }
+                    bool has_auto_trigger_only = false;
+                    for (const auto& u : cls.utf8_constants) {
+                        std::string ul = ToLowerAscii(u);
+                        if (ul.find("crosshairtarget") != std::string::npos ||
+                            ul.find("class_1765") != std::string::npos || // HitResult
+                            ul.find("class_3966") != std::string::npos || // EntityHitResult
+                            ul.find("entityhitresult") != std::string::npos ||
+                            ul.find("scheduledexecutor") != std::string::npos ||
+                            ul.find("java/util/timer") != std::string::npos) {
+                            has_auto_trigger_only = true;
+                            break;
+                        }
+                    }
+                    // Plain combat mixin target when no specific modifier was already recorded
+                    if (is_mixin_class &&
+                        has_attack_method_ref && !has_auto_trigger_only &&
+                        !has_reach_target && !has_velocity_target &&
+                        !skip_debug_or_render &&
+                        state.sensitive_mixin_targets.size() < 12) {
+                        state.sensitive_mixin_targets.push_back(
+                            "Combat / Input mixin (" + cls.class_name + ")");
+                    }
+                    // MissPenalty / Animation mixins only inspect entityHit + fakeAttackParticles without calling method_2918/class_2824
+                    if (has_attack_method_ref && has_auto_trigger_only &&
+                        cls_low.find("misspenalty") == std::string::npos &&
+                        cls_low.find("animation") == std::string::npos &&
+                        state.timer_attack_or_packet_hits.size() < 6) {
+                        state.timer_attack_or_packet_hits.push_back(
+                            "Auto-Attack / TriggerBot behavior (" + cls.class_name + ")");
+                    } else if (has_timer && has_attack_or_packet && state.timer_attack_or_packet_hits.size() < 6) {
+                        state.timer_attack_or_packet_hits.push_back(
+                            "Auto-Attack / TriggerBot behavior (" + cls.class_name + ")");
+                    }
+                    if (has_aim_rot && has_aim_math && state.sensitive_mixin_targets.size() < 12) {
+                        state.sensitive_mixin_targets.push_back(
+                            "AimAssist / Rotation manipulation (" + cls.class_name + ")");
+                    }
                 }
                 if (has_robot && state.robot_automation_hits.size() < 4) {
-                    state.robot_automation_hits.push_back(cls.class_name);
+                    state.robot_automation_hits.push_back(
+                        "Macro / Auto-Totem / Crystal automation (" + cls.class_name + ")");
+                } else if (has_click_slot && has_combat_item && state.robot_automation_hits.size() < 4) {
+                    state.robot_automation_hits.push_back(
+                        "Macro / Auto-Totem / Crystal automation (" + cls.class_name + ")");
                 }
                 if (has_define_class && has_crypto && state.dynamic_loader_hits.size() < 4) {
                     state.dynamic_loader_hits.push_back(cls.class_name);
@@ -804,11 +933,15 @@ void AnalyzeSingleJar(
 
     if (!state.sensitive_mixin_targets.empty()) {
         ++behavioral_signals;
-        behavioral_reasons.push_back("Combat/input/packet mixin (" + state.sensitive_mixin_targets[0] + ")");
+        if (state.sensitive_mixin_targets[0].find("mixin:") == 0) {
+            behavioral_reasons.push_back("Combat/input/packet mixin (" + state.sensitive_mixin_targets[0] + ")");
+        } else {
+            behavioral_reasons.push_back(state.sensitive_mixin_targets[0]);
+        }
     }
     if (!state.timer_attack_or_packet_hits.empty()) {
         ++behavioral_signals;
-        behavioral_reasons.push_back("Timer attack/packet call in " + state.timer_attack_or_packet_hits[0]);
+        behavioral_reasons.push_back(state.timer_attack_or_packet_hits[0]);
     }
     if (!state.embedded_native_bins.empty()) {
         ++behavioral_signals;
@@ -816,7 +949,7 @@ void AnalyzeSingleJar(
     }
     if (!state.robot_automation_hits.empty()) {
         ++behavioral_signals;
-        behavioral_reasons.push_back("java/awt/Robot input automation in " + state.robot_automation_hits[0]);
+        behavioral_reasons.push_back(state.robot_automation_hits[0]);
     }
     if (!state.dynamic_loader_hits.empty()) {
         ++behavioral_signals;
@@ -921,13 +1054,32 @@ void AnalyzeSingleJar(
         return joined;
     };
 
+    auto primary_behavior_label = [&]() -> std::string {
+        if (behavioral_reasons.empty()) return "Suspicious Mod Behavior";
+        const std::string& first = behavioral_reasons[0];
+        if (first.find("Reach / Hitbox") != std::string::npos) return "Reach / Hitbox Modification";
+        if (first.find("Velocity / Knockback") != std::string::npos) return "Velocity / Knockback Modification";
+        if (first.find("Auto-Attack / TriggerBot") != std::string::npos) return "Auto-Attack / TriggerBot Behavior";
+        if (first.find("AimAssist / Rotation") != std::string::npos) return "AimAssist / Rotation Manipulation";
+        if (first.find("Macro / Auto-Totem") != std::string::npos) return "Macro / Auto-Totem / Crystal Automation";
+        if (first.find("Encrypted runtime classloader") != std::string::npos) return "Encrypted Runtime Classloader";
+        if (first.find("Embedded native binary") != std::string::npos) return "Embedded Native Binary";
+        if (first.find("Modified internal JAR entries") != std::string::npos ||
+            first.find("Duplicate ZIP entry") != std::string::npos ||
+            first.find("Modified after MC launch") != std::string::npos) {
+            return "Tampered Mod JAR";
+        }
+        if (first.find("Obfuscation:") != std::string::npos || inv.obfuscation_score > 0) return "Obfuscated Mod";
+        return "Combat / Input Mixin";
+    };
+
     if (behavioral_signals >= 2 || (behavioral_signals >= 1 && !state.weak_sig_hits.empty())) {
         Finding bf;
         bf.module = "ModAnalyzer";
         bf.signature_id = state.spoofed_known_opt_mod ? "mod_spoofed_opt" : "mod_behavioral_combined";
         bf.name = state.spoofed_known_opt_mod
             ? ("Spoofed Optimization Mod: " + state.mod_id + " (" + jar_name + ")")
-            : ("Obfuscated / Suspicious Mod Behavioral Match (" + jar_name + ")");
+            : (primary_behavior_label() + ": " + jar_name);
         bool promote_detected = (behavioral_signals >= 2);
         bf.severity = promote_detected ? Severity::Detected : Severity::Suspicious;
         bf.confidence = promote_detected ? 88 : 68;
@@ -946,10 +1098,10 @@ void AnalyzeSingleJar(
             Finding sf;
             sf.module = "ModAnalyzer";
             sf.signature_id = "mod_behavioral_single";
-            sf.name = (inv.obfuscation_score > 0 ? "Obfuscated Mod: " : "Single Behavioral Signal: ") + jar_name;
+            sf.name = primary_behavior_label() + ": " + jar_name;
             sf.severity = Severity::Suspicious;
             sf.confidence = 58;
-            sf.evidence = jar_utf8 + " | " + behavioral_reasons[0] + " (single signal alone; not auto-Detected)";
+            sf.evidence = jar_utf8 + " | " + behavioral_reasons[0];
             sf.timestamp = ts_str;
             report.findings.push_back(std::move(sf));
         }
@@ -1068,13 +1220,44 @@ void RunJarModule(const ScanContext& ctx, ScanReport& report, const ProgressCall
             std::error_code ec;
             fs::path mdir(Utf8ToWide(mc.mods_dir));
             if (fs::exists(mdir, ec) && fs::is_directory(mdir, ec)) {
+                size_t root_jars = 0;
+                std::vector<fs::path> subdirs;
                 for (const auto& entry : fs::directory_iterator(mdir, fs::directory_options::skip_permission_denied, ec)) {
+                    if (entry.is_directory(ec)) {
+                        subdirs.push_back(entry.path());
+                        continue;
+                    }
                     if (!entry.is_regular_file(ec)) continue;
                     std::string ext = ToLowerAscii(WideToUtf8(entry.path().extension().wstring()));
                     if (ext != ".jar") continue;
                     std::wstring key = Utf8ToWide(ToLowerAscii(WideToUtf8(entry.path().wstring())));
                     if (scanned_files.insert(key).second) {
                         queued.push_back({ entry.path(), mc.mc_start_utc_sec, false });
+                        ++root_jars;
+                    }
+                }
+                if (root_jars == 0 && !subdirs.empty()) {
+                    std::string ver_low = ToLowerAscii(mc.mc_version);
+                    std::vector<fs::path> matching_subdirs;
+                    if (!ver_low.empty()) {
+                        for (const auto& sd : subdirs) {
+                            std::string sd_low = ToLowerAscii(WideToUtf8(sd.filename().wstring()));
+                            if (sd_low.find(ver_low) != std::string::npos) {
+                                matching_subdirs.push_back(sd);
+                            }
+                        }
+                    }
+                    const auto& chosen_subdirs = matching_subdirs.empty() ? subdirs : matching_subdirs;
+                    for (const auto& sd : chosen_subdirs) {
+                        for (const auto& entry : fs::directory_iterator(sd, fs::directory_options::skip_permission_denied, ec)) {
+                            if (!entry.is_regular_file(ec)) continue;
+                            std::string ext = ToLowerAscii(WideToUtf8(entry.path().extension().wstring()));
+                            if (ext != ".jar") continue;
+                            std::wstring key = Utf8ToWide(ToLowerAscii(WideToUtf8(entry.path().wstring())));
+                            if (scanned_files.insert(key).second) {
+                                queued.push_back({ entry.path(), mc.mc_start_utc_sec, false });
+                            }
+                        }
                     }
                 }
             } else {

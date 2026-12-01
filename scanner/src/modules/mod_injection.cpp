@@ -118,9 +118,6 @@ std::string FilenameLowerFromPath(const std::string& path_lower) {
 // %TEMP%\jna-<random>/jna<digits>.dll. It is unsigned by design and loaded by many
 // mods, launchers and Discord integrations, so it must never be treated as a drop.
 bool IsJnaExtractedNative(const std::string& path_lower) {
-    bool in_temp = path_lower.find("\\temp\\") != std::string::npos ||
-                   path_lower.find("/temp/") != std::string::npos;
-    if (!in_temp) return false;
     std::string fn = FilenameLowerFromPath(path_lower);
     if (fn.find("jnidispatch") != std::string::npos) return true;
     if (fn.rfind("jna", 0) != 0 || fn.size() < 8) return false;
@@ -144,11 +141,13 @@ bool IsAllowlistedPathOrLauncher(const std::string& path_lower, const std::strin
     }
     static const char* kTrustedPathTokens[] = {
         "\\java\\", "\\jdk", "\\jre", "\\zulu", "\\temurin", "\\corretto", "\\graalvm",
-        "\\.dawn\\", "\\.feather\\", "\\modrinthapp\\", "\\.lunarclient\\", "\\badlion",
+        "\\.dawn\\", "\\.feather\\", "\\oneclient\\", "\\metadata\\natives\\", "\\.djl.ai\\",
+        "\\modrinthapp\\", "\\.lunarclient\\", "\\badlion",
         "\\prismlauncher\\", "\\multimc\\", "\\curseforge\\",
         "\\nvidia", "\\amd\\", "\\intel\\", "\\discord\\", "\\steam\\",
         "\\obs-studio\\", "\\medal\\", "\\medal.tv", "\\overwolf\\", "\\rivatuner", "\\rtss",
         "\\msi afterburner", "\\nvidia share", "\\epic games\\", "\\program files\\windowsapps\\",
+        "eos-jni-shim", "eos_jni.dll", "tokenizers.dll", "libwinpthread-1.dll", "libgcc_s_seh-1.dll", "libstdc++-6.dll",
         "libopus4j", "librnnoise4j", "libspeex4j", "liblame4j", "c2me-opts-natives",
         "lwjgl", "jnidispatch", "sqlite", "openal", "glfw", "jemalloc",
         "shaderc", "discord_game_sdk", "jansi", "netty_transport", "vulkan",
@@ -203,7 +202,7 @@ bool IsSafeMappedJarLocation(const std::string& path_lower, const EnvironmentInf
     static const char* kSafeJarTokens[] = {
         "\\java\\", "\\jdk", "\\jre", "\\zulu", "\\temurin", "\\corretto", "\\graalvm",
         "\\.minecraft\\libraries\\", "\\.minecraft\\versions\\", "\\.dawn\\", "\\.feather\\",
-        "\\modrinthapp\\", "\\.lunarclient\\", "\\badlion", "\\prismlauncher\\",
+        "\\oneclient\\", "\\modrinthapp\\", "\\.lunarclient\\", "\\badlion", "\\prismlauncher\\",
         "\\multimc\\", "\\curseforge\\"
     };
     for (const char* tok : kSafeJarTokens) {
@@ -1243,8 +1242,8 @@ bool IsAllowlistedPrefetchDll(
         "\\appdata\\local\\dawn\\", "\\appdata\\roaming\\.minecraft\\", "\\appdata\\roaming\\.feather\\",
         "\\appdata\\roaming\\.dawn\\", "\\appdata\\roaming\\modrinthapp\\", "\\appdata\\roaming\\prismlauncher\\",
         "\\appdata\\roaming\\badlion", "\\appdata\\roaming\\discord\\", "\\appdata\\roaming\\.lunarclient\\",
-        "\\.minecraft\\", "\\.lunarclient\\", "\\.feather\\", "\\.dawn\\",
-        "\\labymod", "\\multimc", "\\technic", "\\gdlauncher",
+        "\\.minecraft\\", "\\.lunarclient\\", "\\.feather\\", "\\.dawn\\", "\\oneclient\\", "\\.djl.ai\\",
+        "\\metadata\\natives\\", "\\eos-jni-shim", "\\labymod", "\\multimc", "\\technic", "\\gdlauncher",
         "\\appdata\\local\\temp\\jna-", "\\appdata\\local\\temp\\jna", "\\temp\\jna-", "\\temp\\jna", "\\appdata\\local\\temp\\lwjgl",
         "\\.gradle\\", "\\.m2\\", "\\.jdks\\", "\\.sdkman\\", "\\.idea\\",
         "\\jetbrains\\", "\\intellij", "\\android\\", "\\.android\\",
@@ -1663,14 +1662,24 @@ void RunInjectionModule(const ScanContext& ctx, ScanReport& report, const Progre
 
                     if (unsigned_reported < 6 && !inspected_bases.count(mod_base)) {
                         inspected_bases.insert(mod_base);
-                        ++unsigned_reported;
                         std::string how = IsHighRiskDropLocation(path_low)
                             ? "LoadLibrary (Unsigned From Downloads/Temp)"
                             : "LoadLibrary (Unsigned External DLL)";
                         InjectedDllInfo dll = InspectRemoteDllImage(
                             proc.get(), mc, mod_base, 0x100000, wp, how,
                             threads, sig_eng, ctx.username_lower, now_sec);
-                        emit_dll_finding(dll, "inj_unsigned_dll");
+                        bool from_downloads_desktop =
+                            path_low.find("\\downloads\\") != std::string::npos ||
+                            path_low.find("\\desktop\\") != std::string::npos;
+                        bool has_real_signal =
+                            dll.severity == Severity::Detected ||
+                            dll.has_imgui || dll.has_hooks || dll.has_jni_jvmti ||
+                            dll.is_packed || !dll.detected_traits.empty() ||
+                            from_downloads_desktop;
+                        if (has_real_signal) {
+                            ++unsigned_reported;
+                            emit_dll_finding(dll, "inj_unsigned_dll");
+                        }
                     }
                 }
             }
@@ -1874,10 +1883,12 @@ void RunInjectionModule(const ScanContext& ctx, ScanReport& report, const Progre
                 Finding df;
                 df.module = "Injection";
                 df.signature_id = "inj_dynamic_java_agent";
-                df.name = "Dynamic Java Agent Attached at Runtime (instrument.dll without -javaagent)";
-                df.severity = Severity::Detected;
-                df.confidence = 90;
-                df.evidence = "MC PID " + std::to_string(mc.mc_pid) + " loaded instrument.dll at runtime without a startup -javaagent flag.";
+                df.name = "Runtime Java Agent Support Loaded (instrument.dll)";
+                df.severity = Severity::Info;
+                df.confidence = 30;
+                df.evidence = "MC PID " + std::to_string(mc.mc_pid) +
+                    " loaded instrument.dll at runtime without a startup -javaagent flag. "
+                    "Note: profiling/launcher mods such as Spark (ByteBuddy) and OneClient also load instrument.dll legitimately.";
                 df.timestamp = now_str;
                 report.findings.push_back(std::move(df));
             }

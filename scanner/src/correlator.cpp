@@ -54,6 +54,15 @@ bool IsMcVersionInRange(const std::string& actual, const std::string& min_v, con
 MixinTargetRisk ClassifyMixinTarget(const std::string& target) {
     std::string t = ToLowerAscii(target);
 
+    // Pure HUD queries and event-bus dispatch hooks are not cheat modifications.
+    if (t.find("hasexperiencebar") != std::string::npos ||
+        t.find("hasstatusbars") != std::string::npos ||
+        t.find("getcurrentgamemode") != std::string::npos ||
+        t.find("attackentityevent") != std::string::npos ||
+        t.find("vanillahitboxkey") != std::string::npos) {
+        return MixinTargetRisk::Benign;
+    }
+
     // Check explicit rendering / UI / visual / cosmetic mixins FIRST so e.g. HitBoxRenderMixin stays Benign
     static const char* kBenignNeedles[] = {
         "render", "shader", "font", "textrenderer", "bufferbuilder", "vertex",

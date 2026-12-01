@@ -25,7 +25,7 @@ irm https://raw.githubusercontent.com/star-scanner/star-scanner/main/scan.ps1 | 
 > ```
 
 1. Extracts `StarScanner.exe` into `%TEMP%`.
-2. Verifies its SHA-256 checksum automatically (`9ec4e9538bda629a9b1a2c9215a52e6c4c8419715366e5b7571bbca65c00c3c4`).
+2. Verifies its SHA-256 checksum automatically (`9dd708230687c82eb1ff76583852d995ba2050c5dee39c3871c53c69ff4d056e`).
 3. Launches the active Minecraft instance selector and opens the Desktop HTML report when finished.
 4. Cleans up `%TEMP%` on exit.
 
@@ -108,8 +108,8 @@ python scripts/run_corpus.py
 | Property | Value |
 |---|---|
 | File | `StarScanner.exe` |
-| Size | `1.01 MB (1,055,744 bytes)` |
-| SHA-256 | `9ec4e9538bda629a9b1a2c9215a52e6c4c8419715366e5b7571bbca65c00c3c4` |
+| Size | `1.02 MB (1,065,984 bytes)` |
+| SHA-256 | `9dd708230687c82eb1ff76583852d995ba2050c5dee39c3871c53c69ff4d056e` |
 
 ---
 

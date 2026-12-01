@@ -248,6 +248,7 @@ std::string DetectLauncher(const std::string& cmd_lower, const std::string& game
     // Check gameDir and executable path FIRST so mod jars on classpath never misidentify launcher
     if (has_dir("\\.dawn\\") || has_dir("/dawn/")) return "Dawn Client";
     if (has_dir("\\.feather\\") || has_dir("/feather/")) return "Feather Client";
+    if (has_dir("\\oneclient\\") || has_dir("/oneclient/")) return "OneClient";
     if (has_dir("\\modrinthapp\\") || has_dir("/modrinthapp/")) return "Modrinth App";
     if (has_dir("\\.lunarclient\\") || has_dir("/.lunarclient/")) return "Lunar Client";
     if (has_dir("\\badlion") || has_dir("/badlion")) return "Badlion Client";
@@ -262,6 +263,7 @@ std::string DetectLauncher(const std::string& cmd_lower, const std::string& game
     // Fallback to command-line tokens (launcher brand properties / paths beat loader names,
     // otherwise every Prism + Fabric launch would be labelled "Fabric (Vanilla Launcher)").
     if (cmd_lower.find("modrinth") != std::string::npos) return "Modrinth App";
+    if (cmd_lower.find("oneclient") != std::string::npos) return "OneClient";
     if (cmd_lower.find("lunar") != std::string::npos) return "Lunar Client";
     if (cmd_lower.find("badlion") != std::string::npos) return "Badlion Client";
     if (cmd_lower.find("prismlauncher") != std::string::npos) return "Prism Launcher";
@@ -404,7 +406,13 @@ std::vector<EnvironmentInfo> DiscoverMinecraftInstances(const ScanContext& ctx, 
             } else if (take_kv("--gamedir", env.game_dir)) {
             } else if (take_kv("-djava.library.path", lib_path)) {
             } else if (!a.empty() && a[0] == '-') {
-                if (env.jvm_args.size() < 48) env.jvm_args.push_back(a);
+                bool always_keep = (a_low.rfind("-javaagent:", 0) == 0 ||
+                                    a_low.rfind("-agentpath:", 0) == 0 ||
+                                    a_low.rfind("-agentlib:", 0) == 0 ||
+                                    a_low.rfind("-dfabric.addmods=", 0) == 0);
+                if (always_keep || env.jvm_args.size() < 48) {
+                    env.jvm_args.push_back(a);
+                }
             }
         }
 

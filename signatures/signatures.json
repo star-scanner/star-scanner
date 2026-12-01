@@ -1137,6 +1137,42 @@
       "notes": "Verified official release; contains nested Reflect library using Unsafe."
     },
     {
+      "name": "architectury-19.0.1-fabric.jar",
+      "mod_id": "architectury",
+      "sha256": "661395d6f0bef0d3a794e2db74df5600c7387ba6fb946b172315977201a667c7",
+      "notes": "Verified official Architectury release."
+    },
+    {
+      "name": "noxesium-fabric-3.0.0.jar",
+      "mod_id": "noxesium",
+      "sha256": "cefcbed05be2c679fae440bceb28af3259e93678de8e471a91771dae38b5e11c",
+      "notes": "Verified official Noxesium release."
+    },
+    {
+      "name": "overflowanimations-5.1.13+1.21.11-fabric.jar",
+      "mod_id": "overflowanimations",
+      "sha256": "814537ce0c053ddb6c8a022fe8675208590fbf8afd8fc8481a0f7356e9e4f112",
+      "notes": "Verified official OverflowAnimations release."
+    },
+    {
+      "name": "polyhitbox-1.4.5+1.21.11.jar",
+      "mod_id": "polyhitbox",
+      "sha256": "90e95529a04dbed799ad4606a1f382379754e071aba7410fcf92c655fcd4f141",
+      "notes": "Verified official PolyHitbox release."
+    },
+    {
+      "name": "ShieldFixes-2.1.0+1.21.11.jar",
+      "mod_id": "shieldfixes",
+      "sha256": "8c0125152941ce8cd074a6c7ea1643f0a7f6788cca859f7e9de9a006e3b72380",
+      "notes": "Verified official ShieldFixes release."
+    },
+    {
+      "name": "WalksyLib-2.0.7+1.21.11.jar",
+      "mod_id": "walksylib",
+      "sha256": "6165419218c0757f2f82c995a01ab22149a4796b59588d9da24d96c46cb79620",
+      "notes": "Verified official WalksyLib release."
+    },
+    {
       "name": "sodium",
       "mod_id": "sodium",
       "sha256": "",
