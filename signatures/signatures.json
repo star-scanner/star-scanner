@@ -1109,6 +1109,55 @@
       "fp_notes": "Commercial ghost and anarchy client package roots and loader domains."
     },
     {
+      "id": "novoware_4_0_client",
+      "name": "Novoware 4.0 Client",
+      "module": "mod",
+      "patterns": [
+        "novoRevision",
+        "nova_guard.dll",
+        "assets/lithium/textures/cape_novo.png",
+        "assets/lithium/textures/cape_srnova.png",
+        "assets/lithium/textures/hitbubble.png",
+        "b/w64.bin",
+        "b/brownie.class",
+        "b/ii.sealed",
+        "b/mc.sealed",
+        "b/mx.sealed",
+        "META-INF/native-artifacts.properties",
+        "dev/mdma/qprotect/runtime/native/"
+      ],
+      "and_patterns": [],
+      "regex_patterns": [],
+      "weak": false,
+      "min_mc": "",
+      "max_mc": "",
+      "confidence": 96,
+      "last_verified": "2026-12-01",
+      "fp_notes": "Extracted from Novoware 4.0 disguised cloth-config/lithium JAR and embedded nova_guard.dll PE."
+    },
+    {
+      "id": "novoware_4_0_mem",
+      "name": "Novoware 4.0 Client (Memory)",
+      "module": "memory",
+      "patterns": [
+        "novoRevision",
+        "nova_guard.dll",
+        "assets/lithium/textures/cape_novo.png",
+        "assets/lithium/textures/cape_srnova.png",
+        "b/brownie.class",
+        "dev/mdma/qprotect/runtime/native/",
+        "\\nvg-"
+      ],
+      "and_patterns": [],
+      "regex_patterns": [],
+      "weak": false,
+      "min_mc": "",
+      "max_mc": "",
+      "confidence": 96,
+      "last_verified": "2026-12-01",
+      "fp_notes": "Novoware 4.0 runtime symbols and native DLL markers in JVM memory."
+    },
+    {
       "id": "uc_opensource_ghost_clients",
       "name": "UnknownCheats / Open-Source Ghost Client (Hydrogen / Koid / Xenon / SilentCat)",
       "module": "memory",

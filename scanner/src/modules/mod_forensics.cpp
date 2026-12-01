@@ -766,9 +766,9 @@ void InspectUsnJournal(const ScanContext& ctx, ScanReport& report, const Progres
                         if (!parent_dir.empty()) {
                             display_path = parent_dir + "\\" + display_path;
                         }
-                        bool after_launch = (mc_start_sec > 0 && ts >= mc_start_sec);
+                        bool after_launch = (mc_start_sec > 0 && ts > mc_start_sec + 15);
 
-                        // Skip routine pre-launch launcher toggles (.jar <-> .jar.disabled)
+                        // Skip routine pre-launch and startup-second launcher staging/toggles (.jar <-> .jar.disabled)
                         bool is_disabled_toggle = in_active && !after_launch && action == "Renamed" && !old_name_low.empty() &&
                             ((nl == old_name_low + ".disabled") || (old_name_low == nl + ".disabled"));
                         if (is_disabled_toggle) {
@@ -780,8 +780,8 @@ void InspectUsnJournal(const ScanContext& ctx, ScanReport& report, const Progres
                         std::string rel_mc = FormatRelativeToMc(ts, mc_start_sec);
                         bool sus_drop_name = LooksLikeKnownSuspiciousName(nl) || LooksLikeKnownSuspiciousName(old_name_low);
 
-                        // Skip pre-launch launcher staging/renames/replaces so OneClient/Modrinth/Prism
-                        // modpack syncs do not flood Overview (700+) and Journal (120).
+                        // Skip pre-launch & startup-window (<= 15s after MC launch) launcher staging/renames/replaces
+                        // so OneClient/Modrinth/Prism modpack syncs at MC launch never flag 155 clean mods as High-Risk.
                         if (!after_launch && !sus_drop_name && !(in_active && action == "Deleted")) {
                             off += rec->RecordLength;
                             continue;

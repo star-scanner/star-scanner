@@ -668,7 +668,7 @@ InjectedDllInfo InspectRemoteDllImage(
     if (is_manual || has_cheat_traits) {
         info.severity = Severity::Detected;
         info.confidence = sig_matched ? 98
-            : (jnic_detected ? 95 : (jnh_detected ? 92 : (is_manual ? 90 : 86)));
+            : (jnic_detected ? 95 : (jnh_detected ? 95 : (is_manual ? 90 : 86)));
     } else {
         info.severity = Severity::Suspicious;
         info.confidence = (info.has_imgui || info.has_hooks || info.has_jni_jvmti || info.is_packed)
