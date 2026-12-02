@@ -68,6 +68,7 @@ struct UiState {
     int ignored_java = 0;
     int selected_idx = 0;
     float list_scroll = 0.0f;
+    float list_scroll_target = 0.0f;
     std::vector<size_t> visible_indices;
 
     ComPtr<ID2D1Factory> d2d_factory;
@@ -85,6 +86,9 @@ struct UiState {
     ComPtr<IDWriteTextFormat> fmt_mono;
 
     float anim_time = 0.0f;
+    LARGE_INTEGER qpc_freq{};
+    LARGE_INTEGER qpc_last{};
+    bool qpc_ready = false;
     float mouse_x = static_cast<float>(kWinW) * 0.5f;
     float mouse_y = static_cast<float>(kWinH) * 0.5f;
     float glow_x = static_cast<float>(kWinW) * 0.5f;
@@ -252,47 +256,53 @@ float CubicEaseInOut(float u) {
     return (u < 0.5f) ? (4.0f * u * u * u) : (1.0f - std::powf(-2.0f * u + 2.0f, 3.0f) * 0.5f);
 }
 
+float QuintEaseInOut(float u) {
+    u = (std::max)(0.0f, (std::min)(1.0f, u));
+    return (u < 0.5f) ? (16.0f * u * u * u * u * u) : (1.0f - std::powf(-2.0f * u + 2.0f, 5.0f) * 0.5f);
+}
+
 // 5-chevron star matching the user's open-center < > star motif:
-// smoothly rotates and visibly trades places between opposite < and > chevrons.
+// quintic-eased orbital rotation with silky opposite-pair swaps & layered silver bloom.
 void DrawAnimatedChevronStar(UiState& st, float cx, float cy, float radius, float t, float alpha_scale = 1.0f, float stroke_w = 2.0f) {
     auto* rt = st.d2d_rt.Get();
     if (!rt) return;
 
     constexpr float kPi = 3.14159265f;
     constexpr float kTwoPi = 6.28318530f;
-    constexpr float kPhaseDur = 1.35f;
+    constexpr float kPhaseDur = 1.20f;
     float cycle = std::fmod(t, kPhaseDur * 4.0f);
     int ph = static_cast<int>(std::floor(cycle / kPhaseDur)) % 4;
     float u = (cycle - ph * kPhaseDur) / kPhaseDur;
-    float e = CubicEaseInOut(u);
+    float e = QuintEaseInOut(u);
 
-    float global_spin = 0.0f;
-    float radial_breath = 1.0f;
+    float global_spin = t * 0.16f;
+    float radial_breath = 1.0f + 0.04f * std::sinf(t * 2.2f);
     if (ph == 0) {
-        global_spin = e * (kTwoPi / 5.0f);
-        radial_breath = 1.0f + 0.13f * std::sinf(u * kPi);
+        global_spin += e * (kTwoPi / 5.0f);
+        radial_breath += 0.11f * std::sinf(u * kPi);
     } else if (ph == 1) {
-        global_spin = (kTwoPi / 5.0f);
-        radial_breath = 1.0f + 0.06f * std::sinf(u * kPi);
+        global_spin += (kTwoPi / 5.0f);
+        radial_breath += 0.05f * std::sinf(u * kPi);
     } else if (ph == 2) {
-        global_spin = (kTwoPi / 5.0f) + e * (kTwoPi / 5.0f);
-        radial_breath = 1.0f - 0.08f * std::sinf(u * kPi);
+        global_spin += (kTwoPi / 5.0f) + e * (kTwoPi / 5.0f);
+        radial_breath -= 0.07f * std::sinf(u * kPi);
     } else {
-        global_spin = 2.0f * (kTwoPi / 5.0f);
-        radial_breath = 1.0f + 0.06f * std::sinf(u * kPi);
+        global_spin += 2.0f * (kTwoPi / 5.0f);
+        radial_breath += 0.05f * std::sinf(u * kPi);
     }
 
     auto slot_angle = [&](int idx) -> float {
         return -kPi * 0.5f + global_spin + static_cast<float>(idx) * (kTwoPi / 5.0f);
     };
 
-    float anc_x[5]{}, anc_y[5]{}, orient[5]{};
+    float anc_x[5]{}, anc_y[5]{}, orient[5]{}, energy[5]{};
     float r_anc = radius * 0.72f * radial_breath;
     for (int k = 0; k < 5; ++k) {
         float a = slot_angle(k);
         anc_x[k] = cx + std::cosf(a) * r_anc;
         anc_y[k] = cy + std::sinf(a) * r_anc;
         orient[k] = a;
+        energy[k] = 0.0f;
     }
 
     auto swap_pair = [&](int a_idx, int b_idx, float arc_dir) {
@@ -302,7 +312,7 @@ void DrawAnimatedChevronStar(UiState& st, float cx, float cy, float radius, floa
         float len = std::sqrt(dx * dx + dy * dy);
         float px = (len > 0.01f) ? (-dy / len) : 0.0f;
         float py = (len > 0.01f) ? (dx / len) : 0.0f;
-        float bow = std::sinf(u * kPi) * radius * 0.34f * arc_dir;
+        float bow = std::sinf(u * kPi) * radius * 0.36f * arc_dir;
 
         anc_x[a_idx] = ax + dx * e + px * bow;
         anc_y[a_idx] = ay + dy * e + py * bow;
@@ -311,26 +321,22 @@ void DrawAnimatedChevronStar(UiState& st, float cx, float cy, float radius, floa
 
         float oa = orient[a_idx];
         float ob = orient[b_idx];
-        // Shortest-arc flip through +pi / target orientation while trading places
         float da = ob - oa;
         while (da > kPi) da -= kTwoPi;
         while (da < -kPi) da += kTwoPi;
         orient[a_idx] = oa + da * e;
         orient[b_idx] = ob - da * e;
+        float pulse = std::sinf(u * kPi);
+        energy[a_idx] = pulse;
+        energy[b_idx] = pulse;
     };
 
-    // Phase 1: left '<' (slot 4) and right '>' (slot 1) trade places!
     if (ph == 1) swap_pair(1, 4, 1.0f);
-    // Phase 3: lower-right (slot 2) and lower-left (slot 3) trade places!
     if (ph == 3) swap_pair(2, 3, -1.0f);
 
-    ComPtr<ID2D1SolidColorBrush> halo_b, core_b;
-    rt->CreateSolidColorBrush(D2D1::ColorF(0.83f, 0.90f, 1.0f, 0.16f * alpha_scale), &halo_b);
-    rt->CreateSolidColorBrush(D2D1::ColorF(1.00f, 1.00f, 1.0f, 0.96f * alpha_scale), &core_b);
-
-    float tip_off = radius * 0.32f;
+    float tip_off = radius * 0.33f;
     float back_off = radius * 0.17f;
-    float wing_off = radius * 0.24f;
+    float wing_off = radius * 0.245f;
     ID2D1StrokeStyle* ss = st.round_stroke.Get();
 
     for (int k = 0; k < 5; ++k) {
@@ -338,21 +344,31 @@ void DrawAnimatedChevronStar(UiState& st, float cx, float cy, float radius, floa
         float uy = std::sinf(orient[k]);
         float nx = -uy;
         float ny = ux;
+        float boost = energy[k];
 
         D2D1_POINT_2F tip{ anc_x[k] + ux * tip_off, anc_y[k] + uy * tip_off };
         D2D1_POINT_2F lw{ anc_x[k] - ux * back_off - nx * wing_off, anc_y[k] - uy * back_off - ny * wing_off };
         D2D1_POINT_2F rw{ anc_x[k] - ux * back_off + nx * wing_off, anc_y[k] - uy * back_off + ny * wing_off };
 
-        rt->DrawLine(lw, tip, halo_b.Get(), stroke_w * 2.4f, ss);
-        rt->DrawLine(tip, rw, halo_b.Get(), stroke_w * 2.4f, ss);
-        rt->DrawLine(lw, tip, core_b.Get(), stroke_w, ss);
-        rt->DrawLine(tip, rw, core_b.Get(), stroke_w, ss);
+        ComPtr<ID2D1SolidColorBrush> inner_halo, core_b;
+        rt->CreateSolidColorBrush(D2D1::ColorF(0.85f, 0.92f, 1.0f, (0.14f + 0.14f * boost) * alpha_scale), &inner_halo);
+        rt->CreateSolidColorBrush(D2D1::ColorF(1.00f, 1.00f, 1.0f, (0.94f + 0.06f * boost) * alpha_scale), &core_b);
+
+        rt->DrawLine(lw, tip, inner_halo.Get(), stroke_w * (2.2f + 0.35f * boost), ss);
+        rt->DrawLine(tip, rw, inner_halo.Get(), stroke_w * (2.2f + 0.35f * boost), ss);
+        rt->DrawLine(lw, tip, core_b.Get(), stroke_w * (1.0f + 0.10f * boost), ss);
+        rt->DrawLine(tip, rw, core_b.Get(), stroke_w * (1.0f + 0.10f * boost), ss);
     }
 
     float c_pulse = 0.45f + 0.40f * std::sinf(t * 2.6f);
-    ComPtr<ID2D1SolidColorBrush> center_b;
-    rt->CreateSolidColorBrush(D2D1::ColorF(0.88f, 0.94f, 1.0f, c_pulse * alpha_scale), &center_b);
-    rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), stroke_w * 0.72f, stroke_w * 0.72f), center_b.Get());
+    ComPtr<ID2D1SolidColorBrush> c_core;
+    rt->CreateSolidColorBrush(D2D1::ColorF(0.88f, 0.94f, 1.0f, c_pulse * alpha_scale), &c_core);
+    rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), stroke_w * 0.72f, stroke_w * 0.72f), c_core.Get());
+}
+
+void DrawScanningHero(UiState& st, float cx, float cy, float t, float progress, float alpha_scale) {
+    (void)progress;
+    DrawAnimatedChevronStar(st, cx, cy, 28.0f, t, alpha_scale, 2.15f);
 }
 
 void DrawGridBackground(UiState& st, float w, float h) {
@@ -380,6 +396,10 @@ void DrawGridBackground(UiState& st, float w, float h) {
     for (float y = kStep; y < h; y += kStep) {
         rt->DrawLine(D2D1::Point2F(0.0f, y), D2D1::Point2F(w, y), line_b.Get(), 1.0f);
     }
+    float scan_cx = w * 0.5f;
+    float scan_cy = 104.0f + (static_cast<float>(kWinH) - 352.0f) * 0.5f;
+    float scan_wave_r = std::fmod(st.anim_time * 165.0f, 360.0f);
+
     for (float x = 48.0f; x < w; x += 48.0f) {
         for (float y = 48.0f; y < h; y += 48.0f) {
             float boost = 0.0f;
@@ -390,6 +410,17 @@ void DrawGridBackground(UiState& st, float w, float h) {
                 if (d2 < 130.0f * 130.0f) {
                     float f = 1.0f - (std::sqrt(d2) / 130.0f);
                     boost = f * f * st.glow_alpha;
+                }
+            }
+            if (st.screen == UiScreen::Scanning) {
+                float sdx = x - scan_cx;
+                float sdy = y - scan_cy;
+                float dist = std::sqrt(sdx * sdx + sdy * sdy);
+                float ring_d = std::fabs(dist - scan_wave_r);
+                if (ring_d < 46.0f && dist < 340.0f) {
+                    float wf = 1.0f - (ring_d / 46.0f);
+                    float dist_fade = 1.0f - (dist / 340.0f);
+                    boost = (std::max)(boost, wf * wf * dist_fade * 0.72f);
                 }
             }
             if (boost > 0.02f) {
@@ -536,6 +567,7 @@ void RefreshInstances(UiState& st) {
         ? static_cast<float>(st.selected_idx - kMaxVisibleRows + 1) * kRowPitch
         : 0.0f;
     if (st.list_scroll > MaxListScroll(st)) st.list_scroll = MaxListScroll(st);
+    st.list_scroll_target = st.list_scroll;
 }
 
 void StartScanThread(UiState* st) {
@@ -572,25 +604,47 @@ void StartScanThread(UiState* st) {
 void RenderFrame(UiState& st) {
     if (!st.d2d_rt) return;
 
-    st.anim_time += 0.016f;
-    st.glow_x += (st.mouse_x - st.glow_x) * 0.20f;
-    st.glow_y += (st.mouse_y - st.glow_y) * 0.20f;
-    st.glow_alpha += ((st.mouse_inside ? 1.0f : 0.0f) - st.glow_alpha) * 0.14f;
-    st.screen_enter_t = (std::min)(1.0f, st.screen_enter_t + 0.08f);
-    st.hover_primary_t += ((st.hover_primary ? 1.0f : 0.0f) - st.hover_primary_t) * 0.22f;
-    st.hover_refresh_t += ((st.hover_refresh ? 1.0f : 0.0f) - st.hover_refresh_t) * 0.22f;
-    st.hover_min_t += ((st.hover_min ? 1.0f : 0.0f) - st.hover_min_t) * 0.25f;
-    st.hover_close_t += ((st.hover_close ? 1.0f : 0.0f) - st.hover_close_t) * 0.25f;
+    float dt = 0.016f;
+    if (!st.qpc_ready) {
+        QueryPerformanceFrequency(&st.qpc_freq);
+        QueryPerformanceCounter(&st.qpc_last);
+        st.qpc_ready = true;
+    } else if (st.qpc_freq.QuadPart > 0) {
+        LARGE_INTEGER now{};
+        QueryPerformanceCounter(&now);
+        dt = static_cast<float>(now.QuadPart - st.qpc_last.QuadPart) / static_cast<float>(st.qpc_freq.QuadPart);
+        st.qpc_last = now;
+        dt = (std::max)(0.001f, (std::min)(0.05f, dt));
+    }
+
+    auto exp_lerp = [&](float cur, float tgt, float rate) -> float {
+        float k = 1.0f - std::expf(-rate * dt);
+        return cur + (tgt - cur) * k;
+    };
+
+    st.anim_time += dt;
+    st.glow_x = exp_lerp(st.glow_x, st.mouse_x, 12.0f);
+    st.glow_y = exp_lerp(st.glow_y, st.mouse_y, 12.0f);
+    st.glow_alpha = exp_lerp(st.glow_alpha, st.mouse_inside ? 1.0f : 0.0f, 8.5f);
+    st.screen_enter_t = (std::min)(1.0f, st.screen_enter_t + dt * 3.8f);
+    st.hover_primary_t = exp_lerp(st.hover_primary_t, st.hover_primary ? 1.0f : 0.0f, 14.0f);
+    st.hover_refresh_t = exp_lerp(st.hover_refresh_t, st.hover_refresh ? 1.0f : 0.0f, 14.0f);
+    st.hover_min_t = exp_lerp(st.hover_min_t, st.hover_min ? 1.0f : 0.0f, 16.0f);
+    st.hover_close_t = exp_lerp(st.hover_close_t, st.hover_close ? 1.0f : 0.0f, 16.0f);
     for (int ri = 0; ri < kMaxVisibleRows; ++ri) {
         float rtgt = (st.hover_instance_idx == ri) ? 1.0f : 0.0f;
-        st.row_hover_t[ri] += (rtgt - st.row_hover_t[ri]) * 0.20f;
+        st.row_hover_t[ri] = exp_lerp(st.row_hover_t[ri], rtgt, 13.0f);
     }
+
+    float max_scroll = MaxListScroll(st);
+    st.list_scroll_target = (std::max)(0.0f, (std::min)(max_scroll, st.list_scroll_target));
+    st.list_scroll = exp_lerp(st.list_scroll, st.list_scroll_target, 16.0f);
+    if (std::fabs(st.list_scroll - st.list_scroll_target) < 0.2f) st.list_scroll = st.list_scroll_target;
 
     float target_p = static_cast<float>(st.progress_pct.load()) / 100.0f;
     if (target_p > st.smooth_progress) {
-        float diff = target_p - st.smooth_progress;
-        float step = (std::max)(0.005f, diff * 0.16f);
-        st.smooth_progress = (std::min)(target_p, st.smooth_progress + step);
+        st.smooth_progress = exp_lerp(st.smooth_progress, target_p, 8.0f);
+        if (target_p - st.smooth_progress < 0.002f) st.smooth_progress = target_p;
     }
 
     st.d2d_rt->BeginDraw();
@@ -602,19 +656,69 @@ void RenderFrame(UiState& st) {
     DrawAnimatedChevronStar(st, 28.0f, 24.0f, 11.2f, st.anim_time, 1.0f, 1.55f);
     DrawD2DText(st.d2d_rt.Get(), st.fmt_brand.Get(), "Star Scanner", { 48.0f, 12.0f, 168.0f, 36.0f },
         kAccent, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    D2D1_RECT_F hdr_badge{ 168.0f, 15.0f, 240.0f, 33.0f };
+    const bool is_scanning = (st.screen == UiScreen::Scanning);
+    D2D1_RECT_F hdr_badge{ 168.0f, 15.0f, is_scanning ? 256.0f : 240.0f, 33.0f };
     FillRoundedRect(st.d2d_rt.Get(), hdr_badge, 4.0f, kSurface);
-    DrawRoundedRectBorder(st.d2d_rt.Get(), hdr_badge, 4.0f, kBorder, 1.0f);
-    DrawD2DText(st.d2d_rt.Get(), st.fmt_mono.Get(), "INSTANCE", hdr_badge,
-        kTextMuted, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    DrawRoundedRectBorder(st.d2d_rt.Get(), hdr_badge, 4.0f, is_scanning ? kBorderHi : kBorder, 1.0f);
+    if (is_scanning) {
+        float pulse = 0.45f + 0.55f * (0.5f + 0.5f * std::sinf(st.anim_time * 5.0f));
+        ComPtr<ID2D1SolidColorBrush> dot_b;
+        st.d2d_rt->CreateSolidColorBrush(D2D1::ColorF(0.92f, 0.96f, 1.0f, pulse), &dot_b);
+        st.d2d_rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(hdr_badge.left + 10.0f, 24.0f), 2.3f, 2.3f), dot_b.Get());
+        D2D1_RECT_F btxt{ hdr_badge.left + 14.0f, hdr_badge.top, hdr_badge.right - 4.0f, hdr_badge.bottom };
+        DrawD2DText(st.d2d_rt.Get(), st.fmt_mono.Get(), "SCANNING", btxt,
+            kAccent, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    } else {
+        DrawD2DText(st.d2d_rt.Get(), st.fmt_mono.Get(), "INSTANCE", hdr_badge,
+            kTextMuted, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    }
     DrawLine(st.d2d_rt.Get(), 0.0f, kTitleBarH, static_cast<float>(kWinW), kTitleBarH, kBorder, 1.0f);
 
-    DrawButton(st.d2d_rt.Get(), st.fmt_mono.Get(), st.btn_min,
-        D2D1::ColorF(0.082f, 0.098f, 0.145f, 0.92f * st.hover_min_t), D2D1::ColorF(0, 0, 0, 0), "_",
-        st.hover_min_t > 0.5f ? kAccent : kTextMuted, 6.0f);
-    DrawButton(st.d2d_rt.Get(), st.fmt_mono.Get(), st.btn_close,
-        D2D1::ColorF(kRedClose.r, kRedClose.g, kRedClose.b, 0.92f * st.hover_close_t), D2D1::ColorF(0, 0, 0, 0), "x",
-        st.hover_close_t > 0.4f ? kAccent : kTextMuted, 6.0f);
+    {
+        auto lerp_col = [](D2D1_COLOR_F a, D2D1_COLOR_F b, float t) {
+            return D2D1::ColorF(
+                a.r + (b.r - a.r) * t,
+                a.g + (b.g - a.g) * t,
+                a.b + (b.b - a.b) * t,
+                a.a + (b.a - a.a) * t);
+        };
+
+        // Minimize button: centered crisp horizontal bar
+        if (st.hover_min_t > 0.01f) {
+            FillRoundedRect(st.d2d_rt.Get(), st.btn_min, 6.0f,
+                D2D1::ColorF(0.082f, 0.098f, 0.145f, 0.92f * st.hover_min_t));
+            DrawRoundedRectBorder(st.d2d_rt.Get(), st.btn_min, 6.0f,
+                D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.14f * st.hover_min_t), 1.0f);
+        }
+        float min_cx = (st.btn_min.left + st.btn_min.right) * 0.5f;
+        float min_cy = (st.btn_min.top + st.btn_min.bottom) * 0.5f;
+        ComPtr<ID2D1SolidColorBrush> min_b;
+        st.d2d_rt->CreateSolidColorBrush(lerp_col(kTextMuted, kAccent, st.hover_min_t), &min_b);
+        st.d2d_rt->DrawLine(
+            D2D1::Point2F(min_cx - 5.0f, min_cy),
+            D2D1::Point2F(min_cx + 5.0f, min_cy),
+            min_b.Get(), 1.5f, st.round_stroke.Get());
+
+        // Close button: centered crisp symmetrical X
+        if (st.hover_close_t > 0.01f) {
+            FillRoundedRect(st.d2d_rt.Get(), st.btn_close, 6.0f,
+                D2D1::ColorF(kRedClose.r, kRedClose.g, kRedClose.b, 0.92f * st.hover_close_t));
+            DrawRoundedRectBorder(st.d2d_rt.Get(), st.btn_close, 6.0f,
+                D2D1::ColorF(1.0f, 0.55f, 0.55f, 0.28f * st.hover_close_t), 1.0f);
+        }
+        float cls_cx = (st.btn_close.left + st.btn_close.right) * 0.5f;
+        float cls_cy = (st.btn_close.top + st.btn_close.bottom) * 0.5f;
+        ComPtr<ID2D1SolidColorBrush> cls_b;
+        st.d2d_rt->CreateSolidColorBrush(lerp_col(kTextMuted, kAccent, st.hover_close_t), &cls_b);
+        st.d2d_rt->DrawLine(
+            D2D1::Point2F(cls_cx - 4.25f, cls_cy - 4.25f),
+            D2D1::Point2F(cls_cx + 4.25f, cls_cy + 4.25f),
+            cls_b.Get(), 1.5f, st.round_stroke.Get());
+        st.d2d_rt->DrawLine(
+            D2D1::Point2F(cls_cx + 4.25f, cls_cy - 4.25f),
+            D2D1::Point2F(cls_cx - 4.25f, cls_cy + 4.25f),
+            cls_b.Get(), 1.5f, st.round_stroke.Get());
+    }
 
     if (st.screen == UiScreen::Consent) {
         DrawD2DText(st.d2d_rt.Get(), st.fmt_h2.Get(), "Minecraft Clients (" + std::to_string(st.detected_instances.size()) + ")",
@@ -647,7 +751,6 @@ void RenderFrame(UiState& st) {
         } else {
             const float list_bottom = st.btn_consent_start.top - 10.0f;
             const int total = static_cast<int>(st.detected_instances.size());
-            const float max_scroll = MaxListScroll(st);
             if (st.list_scroll > max_scroll) st.list_scroll = max_scroll;
             const int first = static_cast<int>(st.list_scroll / kRowPitch + 0.0001f);
             const int shown = (std::min)(kMaxVisibleRows, total - first);
@@ -728,9 +831,8 @@ void RenderFrame(UiState& st) {
             st.hover_secondary ? kAccent : kTextMuted, 6.0f);
     } else {
         int disp_pct = (std::max)(1, (std::min)(100, static_cast<int>(std::floor(st.smooth_progress * 100.0f + 0.5f))));
-        float enter_e = CubicEaseInOut(st.screen_enter_t);
-        // Scanning layout was designed for a 352px-tall window; keep it vertically centered now that the window is taller.
-        float y_off = (static_cast<float>(kWinH) - 352.0f) * 0.5f + (1.0f - enter_e) * 10.0f;
+        float enter_e = QuintEaseInOut(st.screen_enter_t);
+        float y_off = (static_cast<float>(kWinH) - 352.0f) * 0.5f + (1.0f - enter_e) * 12.0f;
 
         std::string cur_status;
         {
@@ -738,7 +840,6 @@ void RenderFrame(UiState& st) {
             cur_status = st.status_text;
         }
 
-        // Hero animated 5-chevron star (< > points trading places + smooth rotation)
         DrawAnimatedChevronStar(st, static_cast<float>(kWinW) * 0.5f, 114.0f + y_off, 28.0f, st.anim_time, enter_e, 2.15f);
 
         DrawD2DText(st.d2d_rt.Get(), st.fmt_h2.Get(), "Scanning Active Instance & Forensics",
@@ -746,9 +847,10 @@ void RenderFrame(UiState& st) {
             D2D1::ColorF(1.0f, 1.0f, 1.0f, enter_e), DWRITE_TEXT_ALIGNMENT_CENTER);
 
         DrawD2DText(st.d2d_rt.Get(), st.fmt_mono.Get(), cur_status,
-            { 36.0f, 190.0f + y_off, static_cast<float>(kWinW) - 36.0f, 214.0f + y_off },
+            { 28.0f, 190.0f + y_off, static_cast<float>(kWinW) - 28.0f, 214.0f + y_off },
             D2D1::ColorF(kTextMuted.r, kTextMuted.g, kTextMuted.b, enter_e), DWRITE_TEXT_ALIGNMENT_CENTER);
 
+        // Luminous progress bar with smooth traveling sheen (no stage pills, no tip ball)
         D2D1_RECT_F bar_bg{ 36.0f, 248.0f + y_off, static_cast<float>(kWinW) - 88.0f, 256.0f + y_off };
         FillRoundedRect(st.d2d_rt.Get(), bar_bg, 4.0f, kTrack);
         float bw = (bar_bg.right - bar_bg.left) * (std::max)(0.02f, st.smooth_progress);
@@ -756,13 +858,15 @@ void RenderFrame(UiState& st) {
             { bar_bg.left, bar_bg.top - 1.5f, bar_bg.left + bw, bar_bg.bottom + 1.5f },
             5.5f, D2D1::ColorF(0.84f, 0.91f, 1.0f, 0.14f * enter_e));
         FillRoundedRect(st.d2d_rt.Get(), { bar_bg.left, bar_bg.top, bar_bg.left + bw, bar_bg.bottom }, 4.0f,
-            D2D1::ColorF(1.0f, 1.0f, 1.0f, enter_e));
-        if (bw > 36.0f) {
-            float cyc = std::fmod(st.anim_time * 0.72f, 1.0f);
-            float sx = bar_bg.left + cyc * (bw - 26.0f);
-            ComPtr<ID2D1SolidColorBrush> sb;
-            st.d2d_rt->CreateSolidColorBrush(D2D1::ColorF(0.82f, 0.90f, 1.0f, 0.40f * enter_e), &sb);
-            st.d2d_rt->FillRoundedRectangle(D2D1::RoundedRect({ sx, bar_bg.top, sx + 26.0f, bar_bg.bottom }, 4.0f, 4.0f), sb.Get());
+            D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.96f * enter_e));
+        if (bw > 32.0f) {
+            float cyc = std::fmod(st.anim_time * 0.85f, 1.35f);
+            if (cyc < 1.0f) {
+                float sx = bar_bg.left + cyc * (bw - 26.0f);
+                ComPtr<ID2D1SolidColorBrush> sb;
+                st.d2d_rt->CreateSolidColorBrush(D2D1::ColorF(0.84f, 0.92f, 1.0f, 0.42f * enter_e), &sb);
+                st.d2d_rt->FillRoundedRectangle(D2D1::RoundedRect({ sx, bar_bg.top, sx + 26.0f, bar_bg.bottom }, 4.0f, 4.0f), sb.Get());
+            }
         }
 
         DrawD2DText(st.d2d_rt.Get(), st.fmt_pct.Get(), std::to_string(disp_pct) + "%",
@@ -877,9 +981,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (st && st->screen == UiScreen::Consent) {
                 int lines = GET_WHEEL_DELTA_WPARAM(wp) / WHEEL_DELTA;
                 if (lines != 0) {
-                    st->list_scroll -= static_cast<float>(lines) * kRowPitch;
+                    st->list_scroll_target -= static_cast<float>(lines) * kRowPitch;
                     float max_scroll = MaxListScroll(*st);
-                    st->list_scroll = (std::max)(0.0f, (std::min)(max_scroll, st->list_scroll));
+                    st->list_scroll_target = (std::max)(0.0f, (std::min)(max_scroll, st->list_scroll_target));
                     st->hover_instance_idx = -1;
                 }
                 return 0;
