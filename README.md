@@ -7,6 +7,17 @@
 
 ---
 
+> [!CAUTION]
+> **Security Warning — Verify Before Running:**
+> - **Official `StarScanner.exe` should NEVER flag Windows Defender or your antivirus.** If your antivirus flags a `StarScanner.exe` someone sent you, **DO NOT RUN IT** — it is a fake/trojanized file (RAT/stealer) impersonating Star Scanner.
+> - Only run Star Scanner from the official `star-scanner/star-scanner` GitHub repo (or the PowerShell one-liner below). Never trust random Discord/upload links or typosquatted URLs.
+> - **Official `StarScanner.exe` Check:**
+>   - **Size:** `1.02 MB (1,073,664 bytes)`
+>   - **SHA-256:** `235253684b8d4fd90c6e2e80658a21c8074f50c1391b6632b3f91a2abdf8cd14`
+>   - Verify in PowerShell before opening: `Get-FileHash .\StarScanner.exe -Algorithm SHA256`
+
+---
+
 ## Quick Run
 
 Choose whichever launch method works best on the machine being checked. Both options run the exact same verified binary (`StarScanner.exe`), perform read-only checks locally, and open a self-contained HTML report on the Desktop.
@@ -25,7 +36,7 @@ irm https://raw.githubusercontent.com/star-scanner/star-scanner/main/scan.ps1 | 
 > ```
 
 1. Extracts `StarScanner.exe` into `%TEMP%`.
-2. Verifies its SHA-256 checksum automatically (`e9addb44a0f786ce120b2f1e9587e5555dffb007c80d806de0a983804cbcf35f`).
+2. Verifies its SHA-256 checksum automatically (`235253684b8d4fd90c6e2e80658a21c8074f50c1391b6632b3f91a2abdf8cd14`).
 3. Launches the active Minecraft instance selector and opens the Desktop HTML report when finished.
 4. Cleans up `%TEMP%` on exit.
 
@@ -108,8 +119,8 @@ python scripts/run_corpus.py
 | Property | Value |
 |---|---|
 | File | `StarScanner.exe` |
-| Size | `1.02 MB (1,070,080 bytes)` |
-| SHA-256 | `e9addb44a0f786ce120b2f1e9587e5555dffb007c80d806de0a983804cbcf35f` |
+| Size | `1.02 MB (1,073,664 bytes)` |
+| SHA-256 | `235253684b8d4fd90c6e2e80658a21c8074f50c1391b6632b3f91a2abdf8cd14` |
 
 ---
 
